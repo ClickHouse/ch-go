@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -178,4 +179,45 @@ func BenchmarkColTuple_EncodeColumn(b *testing.B) {
 		buf.Reset()
 		data.EncodeColumn(&buf)
 	}
+}
+
+func TestColTuple_Infer(t *testing.T) {
+	t.Run("Positional", func(t *testing.T) {
+		dt := new(ColDateTime)
+		e := new(ColEnum)
+		v := &ColVariant{Elements: []Column{new(ColInt64), new(ColStr)}}
+		c := ColTuple{dt, e, new(ColStr), v}
+
+		const typ = ColumnType("Tuple(DateTime('Europe/Berlin'), Enum8('a' = 1, 'b' = 2), String, Variant(Int64, String))")
+		require.NoError(t, c.Infer(typ))
+		require.NotNil(t, dt.Location)
+		require.Equal(t, "Europe/Berlin", dt.Location.String())
+		require.Equal(t, ColumnType("Enum8('a' = 1, 'b' = 2)"), e.Type())
+		require.False(t, typ.Conflicts(c.Type()))
+	})
+	t.Run("CountMismatch", func(t *testing.T) {
+		c := ColTuple{new(ColStr), new(ColInt64)}
+		require.Error(t, c.Infer("Tuple(String)"))
+		require.Error(t, c.Infer("Tuple(String, Int64, UInt8)"))
+	})
+	t.Run("InnerError", func(t *testing.T) {
+		c := ColTuple{new(ColStr), new(ColEnum)}
+		require.Error(t, c.Infer("Tuple(String, Int64)"))
+	})
+	t.Run("Named", func(t *testing.T) {
+		dt := new(ColDateTime)
+		e := new(ColEnum)
+		c := ColTuple{
+			Named[time.Time](dt, "ts"),
+			Named[string](e, "kind"),
+			Named[string](new(ColStr), "s"),
+		}
+
+		const typ = ColumnType("Tuple(ts DateTime('Europe/Berlin'), kind Enum8('a' = 1, 'b' = 2), s String)")
+		require.NoError(t, c.Infer(typ))
+		require.NotNil(t, dt.Location)
+		require.Equal(t, "Europe/Berlin", dt.Location.String())
+		require.Equal(t, ColumnType("Enum8('a' = 1, 'b' = 2)"), e.Type())
+		require.Equal(t, typ, c.Type())
+	})
 }
