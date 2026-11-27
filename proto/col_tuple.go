@@ -1,6 +1,10 @@
 package proto
 
-import "github.com/go-faster/errors"
+import (
+	"strings"
+
+	"github.com/go-faster/errors"
+)
 
 // ColTuple is Tuple column.
 //
@@ -36,7 +40,11 @@ type ColNamed[T any] struct {
 	Name string
 }
 
+// Infer strips "name " prefix of named tuple element type.
 func (c *ColNamed[T]) Infer(t ColumnType) error {
+	if s, ok := strings.CutPrefix(string(t), c.Name+" "); ok {
+		t = ColumnType(s)
+	}
 	if v, ok := c.ColumnOf.(Inferable); ok {
 		if err := v.Infer(t); err != nil {
 			return errors.Wrap(err, "named")
@@ -107,10 +115,14 @@ func (c ColTuple) Prepare() error {
 }
 
 func (c ColTuple) Infer(t ColumnType) error {
-	for _, v := range c {
+	elems := t.Elems()
+	if len(elems) != len(c) {
+		return errors.Errorf("%q has %d elements, got %d columns", t, len(elems), len(c))
+	}
+	for i, v := range c {
 		if s, ok := v.(Inferable); ok {
-			if err := s.Infer(t); err != nil {
-				return errors.Wrap(err, "infer")
+			if err := s.Infer(elems[i]); err != nil {
+				return errors.Wrapf(err, "infer [%d]", i)
 			}
 		}
 	}

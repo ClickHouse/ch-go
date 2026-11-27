@@ -153,6 +153,18 @@ func (c *ColAuto) Infer(t ColumnType) error {
 			c.Data = v
 			c.DataType = t
 			return nil
+		case ColumnTypeVariant:
+			v := new(ColVariant)
+			for i, et := range t.Elems() {
+				inner := new(ColAuto)
+				if err := inner.Infer(et); err != nil {
+					return errors.Wrapf(err, "variant [%d]", i)
+				}
+				v.Elements = append(v.Elements, inner.Data)
+			}
+			c.Data = v
+			c.DataType = t
+			return nil
 		case ColumnTypeDateTime64:
 			v := new(ColDateTime64)
 			if err := v.Infer(t); err != nil {
