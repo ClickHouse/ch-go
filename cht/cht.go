@@ -156,6 +156,12 @@ func WithTCP(port int) Option {
 	}
 }
 
+func WithHTTP(port int) Option {
+	return func(o *options) {
+		o.http = port
+	}
+}
+
 func WithMacros(m Map) Option {
 	return func(o *options) {
 		o.macros = m
