@@ -33,7 +33,7 @@ func (c *Client) cancelQuery() error {
 
 	// Not using c.buf to prevent data race.
 	b := proto.Buffer{
-		Buf: make([]byte, 1),
+		Buf: make([]byte, 0, 1),
 	}
 	proto.ClientCodeCancel.Encode(&b)
 
@@ -102,7 +102,7 @@ func (c *Client) sendQuery(ctx context.Context, q Query) error {
 			InitialQueryID: q.QueryID,
 			InitialAddress: c.conn.LocalAddr().String(),
 			OSUser:         "",
-			ClientHostname: "",
+			ClientHostname: c.hostname,
 			ClientName:     c.version.Name,
 
 			Span:     trace.SpanContextFromContext(ctx),
