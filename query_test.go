@@ -889,6 +889,37 @@ func TestClient_Query(t *testing.T) {
 			require.Equal(t, data.Row(i), gotData.Row(i))
 		}
 	})
+	t.Run("AutoResultState", func(t *testing.T) {
+		t.Parallel()
+		conn := Conn(t)
+
+		selectAuto := func(t *testing.T, body string) proto.Column {
+			t.Helper()
+
+			res := proto.Results{proto.AutoResult("v")}
+			require.NoError(t, conn.Do(ctx, Query{Body: body, Result: res}), "select")
+
+			return res[0].Data.(*proto.ColAuto).Data
+		}
+
+		t.Run("LowCardinality", func(t *testing.T) {
+			got := selectAuto(t, "SELECT toLowCardinality(toString(number % 2)) AS v FROM numbers(4)")
+			lc, ok := got.(*proto.ColLowCardinality[string])
+			require.True(t, ok, "%T", got)
+			require.Equal(t, 4, lc.Rows())
+			for i := range lc.Rows() {
+				require.Equal(t, fmt.Sprint(i%2), lc.Row(i))
+			}
+		})
+		t.Run("ArrayLowCardinality", func(t *testing.T) {
+			got := selectAuto(t, "SELECT [toLowCardinality('a'), toLowCardinality(toString(number))] AS v FROM numbers(2)")
+			arr, ok := got.(*proto.ColArr[string])
+			require.True(t, ok, "%T", got)
+			require.Equal(t, 2, arr.Rows())
+			require.Equal(t, []string{"a", "0"}, arr.Row(0))
+			require.Equal(t, []string{"a", "1"}, arr.Row(1))
+		})
+	})
 	t.Run("InsertDecimal32", func(t *testing.T) {
 		t.Parallel()
 		conn := Conn(t)

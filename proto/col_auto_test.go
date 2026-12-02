@@ -67,3 +67,82 @@ func TestColAuto_Infer(t *testing.T) {
 		require.Equal(t, 0, r.Data.Rows())
 	}
 }
+
+func TestColAuto_State(t *testing.T) {
+	roundTrip := func(t *testing.T, data Column) Column {
+		t.Helper()
+
+		var buf Buffer
+		blk := Block{Columns: 1, Rows: data.Rows()}
+		require.NoError(t, blk.EncodeRawBlock(&buf, Version, []InputColumn{{Name: "c", Data: data}}))
+
+		// Trailing marker catches unconsumed bytes and desync.
+		buf.PutString("end")
+
+		res := Results{AutoResult("c")}
+		r := buf.Reader()
+
+		var dec Block
+		require.NoError(t, dec.DecodeRawBlock(r, Version, res))
+		require.Equal(t, data.Rows(), dec.Rows)
+
+		end, err := r.Str()
+		require.NoError(t, err)
+		require.Equal(t, "end", end)
+
+		auto, ok := res[0].Data.(*ColAuto)
+		require.True(t, ok, "%T", res[0].Data)
+		require.Equal(t, data.Type(), auto.Type())
+
+		return auto.Data
+	}
+
+	t.Run("LowCardinality", func(t *testing.T) {
+		vals := []string{"foo", "bar", "foo", "baz"}
+		data := new(ColStr).LowCardinality()
+		data.AppendArr(vals)
+
+		got := roundTrip(t, data)
+
+		lc, ok := got.(*ColLowCardinality[string])
+		require.True(t, ok, "%T", got)
+		require.Equal(t, len(vals), lc.Rows())
+		for i, s := range vals {
+			require.Equal(t, s, lc.Row(i))
+		}
+	})
+	t.Run("ArrayLowCardinality", func(t *testing.T) {
+		vals := [][]string{{"foo", "bar"}, {}, {"foo"}}
+		data := new(ColStr).LowCardinality().Array()
+		data.AppendArr(vals)
+
+		got := roundTrip(t, data)
+
+		arr, ok := got.(*ColArr[string])
+		require.True(t, ok, "%T", got)
+		require.Equal(t, len(vals), arr.Rows())
+		require.Equal(t, []string{"foo", "bar"}, arr.Row(0))
+		require.Empty(t, arr.Row(1))
+		require.Equal(t, []string{"foo"}, arr.Row(2))
+	})
+	t.Run("Input", func(t *testing.T) {
+		vals := []string{"foo", "bar", "foo"}
+
+		concrete := new(ColStr).LowCardinality()
+		concrete.AppendArr(vals)
+
+		var auto ColAuto
+		require.NoError(t, auto.Infer("LowCardinality(String)"))
+		auto.Data.(*ColLowCardinality[string]).AppendArr(vals)
+
+		encode := func(data Column) []byte {
+			var buf Buffer
+			blk := Block{Columns: 1, Rows: data.Rows()}
+			require.NoError(t, blk.EncodeRawBlock(&buf, Version, []InputColumn{{Name: "c", Data: data}}))
+
+			return buf.Buf
+		}
+
+		require.Equal(t, encode(concrete), encode(&auto))
+	})
+}
