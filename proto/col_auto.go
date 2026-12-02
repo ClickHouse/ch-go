@@ -170,8 +170,11 @@ func (c *ColAuto) Infer(t ColumnType) error {
 }
 
 var (
-	_ Column    = &ColAuto{}
-	_ Inferable = &ColAuto{}
+	_ Column       = &ColAuto{}
+	_ Inferable    = &ColAuto{}
+	_ StateEncoder = &ColAuto{}
+	_ StateDecoder = &ColAuto{}
+	_ Preparable   = &ColAuto{}
 )
 
 func (c ColAuto) Type() ColumnType {
@@ -188,6 +191,29 @@ func (c ColAuto) DecodeColumn(r *Reader, rows int) error {
 
 func (c ColAuto) Reset() {
 	c.Data.Reset()
+}
+
+// DecodeState implements StateDecoder, ensuring state for inferred column.
+func (c ColAuto) DecodeState(r *Reader) error {
+	if s, ok := c.Data.(StateDecoder); ok {
+		return s.DecodeState(r)
+	}
+	return nil
+}
+
+// EncodeState implements StateEncoder, ensuring state for inferred column.
+func (c ColAuto) EncodeState(b *Buffer) {
+	if s, ok := c.Data.(StateEncoder); ok {
+		s.EncodeState(b)
+	}
+}
+
+// Prepare ensures Preparable column propagation.
+func (c ColAuto) Prepare() error {
+	if p, ok := c.Data.(Preparable); ok {
+		return p.Prepare()
+	}
+	return nil
 }
 
 func (c ColAuto) EncodeColumn(b *Buffer) {
