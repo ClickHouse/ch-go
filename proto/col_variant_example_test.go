@@ -84,39 +84,30 @@ func ExampleColVariant_Array() {
 
 	arr := v.Array()
 
-	// [1, 'a']
 	ints.Append(1)
 	strs.Append("a")
-	arr.Offsets.Append(uint64(v.Rows()))
+	arr.EndRow() // [1, 'a']
 
-	// [NULL]
 	v.Append(proto.VariantNull)
-	arr.Offsets.Append(uint64(v.Rows()))
+	arr.EndRow() // [NULL]
 
 	fmt.Println(arr.Type())
 
-	var st int
-	for _, end := range arr.Offsets {
-		fmt.Print("[")
+	for r := range arr.Rows() {
+		var row []any
 
-		for i := st; i < int(end); i++ {
-			if i > st {
-				fmt.Print(" ")
-			}
-
-			switch v.Row(i) {
+		for i, d := range arr.RowRange2(r) {
+			switch d {
 			case ints.D:
-				fmt.Print(ints.Row(i))
+				row = append(row, ints.Row(i))
 			case strs.D:
-				fmt.Print(strs.Row(i))
+				row = append(row, strs.Row(i))
 			case proto.VariantNull:
-				fmt.Print("NULL")
+				row = append(row, "NULL")
 			}
 		}
 
-		fmt.Println("]")
-
-		st = int(end)
+		fmt.Println(row)
 	}
 
 	// Output:
