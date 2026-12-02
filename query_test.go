@@ -889,6 +889,168 @@ func TestClient_Query(t *testing.T) {
 			require.Equal(t, data.Row(i), gotData.Row(i))
 		}
 	})
+	t.Run("AutoResultState", func(t *testing.T) {
+		t.Parallel()
+		conn := ConnOpt(t, Options{
+			Settings: []Setting{
+				// Required on 24.x, obsolete and enabled by default since 25.3.
+				SettingInt("allow_experimental_variant_type", 1),
+			},
+		})
+
+		selectAuto := func(t *testing.T, body string) proto.Column {
+			t.Helper()
+
+			res := proto.Results{proto.AutoResult("v")}
+			require.NoError(t, conn.Do(ctx, Query{Body: body, Result: res}), "select")
+
+			return res[0].Data.(*proto.ColAuto).Data
+		}
+
+		t.Run("Variant", func(t *testing.T) {
+			if v := conn.ServerInfo(); v.Major < 24 {
+				t.Skipf("Variant unsupported on %d.%d", v.Major, v.Minor)
+			}
+
+			got := selectAuto(t, "SELECT multiIf(number = 0, 42::Variant(Int64, String), number = 1, 'foo'::Variant(Int64, String), NULL) AS v FROM numbers(3)")
+			v, ok := got.(*proto.ColVariant)
+			require.True(t, ok, "%T", got)
+			require.Equal(t, proto.ColumnType("Variant(Int64, String)"), v.Type())
+			require.Equal(t, 3, v.Rows())
+
+			ints := proto.VariantElement[int64]{Data: v.Elements[0].(*proto.ColInt64), D: 0, V: v}
+			strs := proto.VariantElement[string]{Data: v.Elements[1].(*proto.ColStr), D: 1, V: v}
+			require.Equal(t, []proto.VariantDiscr{0, 1, proto.VariantNull}, []proto.VariantDiscr{v.Row(0), v.Row(1), v.Row(2)})
+			require.Equal(t, int64(42), ints.Row(0))
+			require.Equal(t, "foo", strs.Row(1))
+		})
+		t.Run("LowCardinality", func(t *testing.T) {
+			got := selectAuto(t, "SELECT toLowCardinality(toString(number % 2)) AS v FROM numbers(4)")
+			lc, ok := got.(*proto.ColLowCardinality[string])
+			require.True(t, ok, "%T", got)
+			require.Equal(t, 4, lc.Rows())
+			for i := range lc.Rows() {
+				require.Equal(t, fmt.Sprint(i%2), lc.Row(i))
+			}
+		})
+		t.Run("ArrayLowCardinality", func(t *testing.T) {
+			got := selectAuto(t, "SELECT [toLowCardinality('a'), toLowCardinality(toString(number))] AS v FROM numbers(2)")
+			arr, ok := got.(*proto.ColArr[string])
+			require.True(t, ok, "%T", got)
+			require.Equal(t, 2, arr.Rows())
+			require.Equal(t, []string{"a", "0"}, arr.Row(0))
+			require.Equal(t, []string{"a", "1"}, arr.Row(1))
+		})
+	})
+	t.Run("InsertVariant", func(t *testing.T) {
+		t.Parallel()
+		conn := ConnOpt(t, Options{
+			Settings: []Setting{
+				// Required on 24.x, obsolete and enabled by default since 25.3.
+				SettingInt("allow_experimental_variant_type", 1),
+			},
+		})
+		if v := conn.ServerInfo(); v.Major < 24 {
+			t.Skipf("Variant unsupported on %d.%d", v.Major, v.Minor)
+		}
+
+		require.NoError(t, conn.Do(ctx, Query{
+			Body: "CREATE TABLE test_table (v Variant(Int64, String)) ENGINE = Memory",
+		}), "create table")
+
+		var data proto.ColVariant
+		i64 := proto.AddVariant(&data, new(proto.ColInt64))
+		str := proto.AddVariant(&data, new(proto.ColStr))
+
+		i64.Append(42)
+		str.Append("foo")
+		data.Append(proto.VariantNull)
+		i64.Append(100)
+		str.AppendArr([]string{"bar", ""})
+
+		require.NoError(t, conn.Do(ctx, Query{
+			Body: "INSERT INTO test_table VALUES",
+			Input: []proto.InputColumn{
+				{Name: "v", Data: &data},
+			},
+		}), "insert")
+
+		requireData := func(t *testing.T, got *proto.ColVariant) {
+			t.Helper()
+
+			require.Equal(t, proto.ColumnType("Variant(Int64, String)"), got.Type())
+			require.Equal(t, data.Rows(), got.Rows())
+
+			gi64 := proto.VariantElement[int64]{Data: got.Elements[0].(*proto.ColInt64), D: 0, V: got}
+			gstr := proto.VariantElement[string]{Data: got.Elements[1].(*proto.ColStr), D: 1, V: got}
+
+			for i := range data.Rows() {
+				require.Equal(t, data.Row(i), got.Row(i), "row %d", i)
+
+				switch data.Row(i) {
+				case i64.D:
+					require.Equal(t, i64.Row(i), gi64.Row(i), "row %d", i)
+				case str.D:
+					require.Equal(t, str.Row(i), gstr.Row(i), "row %d", i)
+				default:
+					require.Equal(t, -1, got.RowOffset(i), "row %d", i)
+				}
+			}
+		}
+
+		t.Run("Read", func(t *testing.T) {
+			got := &proto.ColVariant{Elements: []proto.Column{new(proto.ColInt64), new(proto.ColStr)}}
+			require.NoError(t, conn.Do(ctx, Query{
+				Body: "SELECT v FROM test_table",
+				Result: proto.Results{
+					{Name: "v", Data: got},
+				},
+			}), "select")
+			requireData(t, got)
+		})
+		t.Run("Auto", func(t *testing.T) {
+			var res proto.Results
+			require.NoError(t, conn.Do(ctx, Query{
+				Body:   "SELECT v FROM test_table",
+				Result: res.Auto(),
+			}), "select")
+			require.Len(t, res, 1)
+
+			got, ok := res[0].Data.(*proto.ColVariant)
+			require.True(t, ok, "%T", res[0].Data)
+			requireData(t, got)
+		})
+		t.Run("Tuple", func(t *testing.T) {
+			got := &proto.ColVariant{Elements: []proto.Column{new(proto.ColInt64), new(proto.ColStr)}}
+			require.NoError(t, conn.Do(ctx, Query{
+				Body: "SELECT tuple(v) AS t FROM test_table",
+				Result: proto.Results{
+					{Name: "t", Data: proto.ColTuple{got}},
+				},
+			}), "select")
+			requireData(t, got)
+		})
+		t.Run("MissingValue", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+
+			var bad proto.ColVariant
+			bi64 := proto.AddVariant(&bad, new(proto.ColInt64))
+			proto.AddVariant(&bad, new(proto.ColStr))
+			bi64.Append(1)
+			bad.Append(1) // String row without value
+
+			err := conn.Do(ctx, Query{
+				Body: "INSERT INTO test_table VALUES",
+				Input: []proto.InputColumn{
+					{Name: "v", Data: &bad},
+				},
+			})
+			require.Error(t, err)
+			require.NotErrorIs(t, err, context.DeadlineExceeded)
+			require.Contains(t, err.Error(), "1 discriminators")
+		})
+	})
 	t.Run("InsertDecimal32", func(t *testing.T) {
 		t.Parallel()
 		conn := Conn(t)
