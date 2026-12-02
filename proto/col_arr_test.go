@@ -159,3 +159,45 @@ func TestColArr_DecodeColumn(t *testing.T) {
 	require.NoError(t, out.DecodeColumn(r, rows))
 	requireEqual[[]int8](t, arr, out)
 }
+
+func TestColArr_EndRow(t *testing.T) {
+	arr := new(ColStr).Array()
+	data := arr.Data.(*ColStr)
+
+	data.Append("a")
+	data.Append("b")
+	arr.EndRow()
+	arr.EndRow()
+	data.Append("c")
+	arr.EndRow()
+
+	require.Equal(t, 3, arr.Rows())
+	require.Equal(t, ColUInt64{2, 2, 3}, arr.Offsets)
+	require.Equal(t, []string{"a", "b"}, arr.Row(0))
+	require.Empty(t, arr.Row(1))
+	require.Equal(t, []string{"c"}, arr.Row(2))
+
+	t.Run("RowBounds", func(t *testing.T) {
+		for _, tc := range []struct{ i, st, end int }{
+			{0, 0, 2},
+			{1, 2, 2},
+			{2, 2, 3},
+		} {
+			st, end := arr.RowBounds(tc.i)
+			require.Equal(t, [2]int{tc.st, tc.end}, [2]int{st, end}, "row %d", tc.i)
+			require.Equal(t, tc.end-tc.st, arr.RowLen(tc.i), "row %d", tc.i)
+		}
+	})
+	t.Run("Append", func(t *testing.T) {
+		app := new(ColStr).Array()
+		app.Append([]string{"a", "b"})
+		app.Append(nil)
+		app.Append([]string{"c"})
+		require.Equal(t, arr.Offsets, app.Offsets)
+
+		appArr := new(ColStr).Array()
+		appArr.AppendArr([][]string{{"a", "b"}, {}, {"c"}})
+		require.Equal(t, arr.Offsets, appArr.Offsets)
+		require.Equal(t, data, appArr.Data)
+	})
+}
