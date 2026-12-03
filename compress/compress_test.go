@@ -103,6 +103,34 @@ func TestReaderWriterBufferReuse(t *testing.T) {
 	}
 }
 
+func TestReaderNoStaleDataAfterError(t *testing.T) {
+	data := bytes.Repeat([]byte("12345678"), 64)
+	for _, m := range MethodValues() {
+		m := m
+		t.Run(m.String(), func(t *testing.T) {
+			w := NewWriter(LevelZero, m)
+			require.NoError(t, w.Compress(data))
+
+			// One valid block followed by a truncated header.
+			stream := append(append([]byte{}, w.Data...), w.Data[:headerSize-1]...)
+
+			r := NewReader(bytes.NewReader(stream))
+			got := make([]byte, len(data))
+			_, err := io.ReadFull(r, got)
+			require.NoError(t, err)
+			require.Equal(t, data, got)
+
+			// readBlock fails on the truncated header. A retry must keep
+			// reporting the error instead of replaying the previous block.
+			for i := 0; i < 2; i++ {
+				n, err := r.Read(got)
+				require.Error(t, err)
+				require.Zero(t, n)
+			}
+		})
+	}
+}
+
 func BenchmarkWriter_Compress(b *testing.B) {
 	// Highly compressible data.
 	data := bytes.Repeat([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 1800)
@@ -138,6 +166,76 @@ func randData(n int) []byte {
 		panic(err)
 	}
 	return buf
+}
+
+func growingBlocks() [][]byte {
+	blocks := make([][]byte, 0, 100)
+	for i := 0; i < 100; i++ {
+		blocks = append(blocks, randData((100+200*i)*16))
+	}
+	return blocks
+}
+
+func BenchmarkWriter_GrowingBlocks(b *testing.B) {
+	blocks := growingBlocks()
+	var total int
+	for _, block := range blocks {
+		total += len(block)
+	}
+
+	for _, m := range MethodValues() {
+		m := m
+		b.Run(m.String(), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(total))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				// Fresh writer per operation to exercise buffer growth.
+				w := NewWriter(LevelZero, m)
+				for _, block := range blocks {
+					if err := w.Compress(block); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkReader_GrowingBlocks(b *testing.B) {
+	blocks := growingBlocks()
+
+	for _, m := range MethodValues() {
+		m := m
+		b.Run(m.String(), func(b *testing.B) {
+			w := NewWriter(LevelZero, m)
+			var (
+				stream []byte
+				total  int
+			)
+			out := make([][]byte, len(blocks))
+			for i, block := range blocks {
+				if err := w.Compress(block); err != nil {
+					b.Fatal(err)
+				}
+				stream = append(stream, w.Data...)
+				out[i] = make([]byte, len(block))
+				total += len(block)
+			}
+
+			b.ReportAllocs()
+			b.SetBytes(int64(total))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				r := NewReader(bytes.NewReader(stream))
+				for j := range blocks {
+					if _, err := io.ReadFull(r, out[j]); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+	}
 }
 
 func BenchmarkReader_Read(b *testing.B) {

@@ -29,9 +29,13 @@ func FormatU128(v city.U128) string {
 	return fmt.Sprintf("%x", buf)
 }
 
+// resize returns b resized to n. If b has enough capacity it is resliced
+// without zeroing, so callers must write every byte they expose before it is
+// read. On growth it keeps append's geometric growth instead of allocating the
+// exact size on every block.
 func resize(b []byte, n int) []byte {
 	if cap(b) < n {
-		return make([]byte, n)
+		return append(b[:0], make([]byte, n)...)
 	}
 	return b[:n]
 }
