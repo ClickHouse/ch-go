@@ -95,8 +95,27 @@ func (c *ColAuto) Infer(t ColumnType) error {
 				}
 			}
 		case ColumnTypeDateTime:
+			// The server reads DateTime(P[, tz]) with P > 0 as DateTime64(P[, tz]),
+			// and DateTime(0[, tz]) as DateTime[(tz)].
+			precision, tz, hasPrecision := cutDateTimePrecision(string(t.Elem()))
+			if hasPrecision && precision > 0 {
+				v := new(ColDateTime64)
+				if err := v.Infer(ColumnTypeDateTime64.Sub(ColumnType(t.Elem()))); err != nil {
+					return errors.Wrap(err, "datetime")
+				}
+				c.Data = v
+				c.DataType = t
+				return nil
+			}
+			inner := t
+			if hasPrecision {
+				inner = ColumnTypeDateTime
+				if tz != "" {
+					inner = ColumnTypeDateTime.Sub(ColumnType(tz))
+				}
+			}
 			v := new(ColDateTime)
-			if err := v.Infer(t); err != nil {
+			if err := v.Infer(inner); err != nil {
 				return errors.Wrap(err, "datetime")
 			}
 			c.Data = v
@@ -167,6 +186,18 @@ func (c *ColAuto) Infer(t ColumnType) error {
 
 	c.DataType = t
 	return nil
+}
+
+// cutDateTimePrecision splits the arguments of DateTime(P[, tz]) into the
+// precision P and the timezone. It returns false if the first argument is not
+// a precision, for example in DateTime('UTC').
+func cutDateTimePrecision(elem string) (precision int, tz string, ok bool) {
+	first, rest, _ := strings.Cut(elem, ",")
+	precision, err := strconv.Atoi(strings.TrimSpace(first))
+	if err != nil {
+		return 0, "", false
+	}
+	return precision, strings.TrimSpace(rest), true
 }
 
 var (

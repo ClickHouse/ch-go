@@ -1405,6 +1405,34 @@ func TestClient_Query_Bool(t *testing.T) {
 	require.Equal(t, data, res)
 }
 
+func TestClient_Query_AutoDateTimePrecision(t *testing.T) {
+	// DateTime(3, 'UTC') is DateTime64(3, 'UTC') on the server.
+	t.Parallel()
+	ctx := context.Background()
+	conn := Conn(t)
+	require.NoError(t, conn.Do(ctx, Query{
+		Body: "CREATE TABLE test_table (d DateTime64(3, 'UTC')) ENGINE = MergeTree ORDER BY tuple()",
+	}), "create table")
+
+	var data proto.ColAuto
+	require.NoError(t, data.Infer("DateTime(3, 'UTC')"))
+	in := data.Data.(*proto.ColDateTime64)
+	value := time.Date(2026, 1, 2, 3, 4, 5, 123_000_000, time.UTC)
+	in.Append(value)
+	require.NoError(t, conn.Do(ctx, Query{
+		Body:  "INSERT INTO test_table VALUES",
+		Input: []proto.InputColumn{{Name: "d", Data: data}},
+	}), "insert")
+
+	var res proto.ColStr
+	require.NoError(t, conn.Do(ctx, Query{
+		Body:   "SELECT toString(d) FROM test_table",
+		Result: proto.ResultColumn{Data: &res},
+	}), "select")
+	require.Equal(t, 1, res.Rows())
+	require.Equal(t, "2026-01-02 03:04:05.123", res.Row(0))
+}
+
 func BenchmarkClient_decodeBlock(b *testing.B) {
 	// Encoding block.
 	buf := new(proto.Buffer)
