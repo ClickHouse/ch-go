@@ -1405,6 +1405,54 @@ func TestClient_Query_Bool(t *testing.T) {
 	require.Equal(t, data, res)
 }
 
+func TestClient_Query_DecimalAliases(t *testing.T) {
+	// Decimal is Decimal(10, 0) and Decimal64(2) is Decimal(18, 2) on the
+	// server, which sends the normalized names.
+	t.Parallel()
+	ctx := context.Background()
+	conn := Conn(t)
+
+	t.Run("Read", func(t *testing.T) {
+		for _, tt := range []struct {
+			expr string
+			col  proto.Column
+		}{
+			{"CAST(5, 'Decimal')", proto.Alias(new(proto.ColDecimal64), "Decimal")},
+			{"CAST(5, 'Nullable(Decimal)')", proto.Alias(new(proto.ColDecimal64).Nullable(), "Nullable(Decimal)")},
+			{"[CAST(5, 'Decimal')]", proto.Alias(new(proto.ColDecimal64).Array(), "Array(Decimal)")},
+			{"CAST(5, 'Decimal32(2)')", proto.Alias(new(proto.ColDecimal32), "Decimal32(2)")},
+			{"CAST(5, 'Decimal64(2)')", proto.Wrap(new(proto.ColDecimal64), 2)},
+		} {
+			require.NoError(t, conn.Do(ctx, Query{
+				Body:   "SELECT " + tt.expr + " AS v",
+				Result: proto.Results{{Name: "v", Data: tt.col}},
+			}), tt.expr)
+			require.Equal(t, 1, tt.col.Rows(), tt.expr)
+		}
+	})
+	t.Run("InsertAuto", func(t *testing.T) {
+		require.NoError(t, conn.Do(ctx, Query{
+			Body: "CREATE TABLE test_decimal_alias (v Decimal) ENGINE = MergeTree ORDER BY tuple()",
+		}), "create table")
+
+		var data proto.ColAuto
+		require.NoError(t, data.Infer("Decimal"))
+		data.Data.(*proto.ColDecimal64).Append(5)
+		require.NoError(t, conn.Do(ctx, Query{
+			Body:  "INSERT INTO test_decimal_alias VALUES",
+			Input: []proto.InputColumn{{Name: "v", Data: data}},
+		}), "insert")
+
+		var res proto.ColStr
+		require.NoError(t, conn.Do(ctx, Query{
+			Body:   "SELECT toString(v) FROM test_decimal_alias",
+			Result: proto.ResultColumn{Data: &res},
+		}), "select")
+		require.Equal(t, 1, res.Rows())
+		require.Equal(t, "5", res.Row(0))
+	})
+}
+
 func BenchmarkClient_decodeBlock(b *testing.B) {
 	// Encoding block.
 	buf := new(proto.Buffer)
