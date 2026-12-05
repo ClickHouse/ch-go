@@ -35,7 +35,7 @@ func (c ColTime64) Type() ColumnType {
 func (c *ColTime64) Infer(t ColumnType) error {
 	elem := t.Elem()
 	if elem == "" {
-		c.Precision = PrecisionNano
+		c.Precision = PrecisionMilli
 		return nil
 	}
 
