@@ -59,7 +59,10 @@ func (c ColDateTime64) Type() ColumnType {
 func (c *ColDateTime64) Infer(t ColumnType) error {
 	elem := string(t.Elem())
 	if elem == "" {
-		return errors.Errorf("invalid DateTime64: no elements in %q", t)
+		// The server reads DateTime64 without a precision as DateTime64(3).
+		c.Precision = PrecisionMilli
+		c.PrecisionSet = true
+		return nil
 	}
 	pStr, locStr, hasloc := strings.Cut(elem, ",")
 	pStr = strings.Trim(pStr, `' `)
