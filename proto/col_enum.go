@@ -61,23 +61,31 @@ func (e *ColEnum) parse(t ColumnType) error {
 
 	elements := t.Elem().String()
 	for _, elem := range strings.Split(elements, ",") {
-		def := strings.TrimSpace(elem)
-		// 'hello' = 1
-		left, right, hascomma := strings.Cut(def, "=")
-		if !hascomma {
-			return errors.Errorf("bad enum definition %q", def)
-		}
-		left = strings.TrimSpace(left)   // 'hello'
-		right = strings.TrimSpace(right) // 1
-		idx, err := strconv.Atoi(right)
-		if err != nil {
-			return errors.Errorf("bad right side of definition %q", right)
-		}
-		left = strings.TrimFunc(left, func(c rune) bool {
-			return c == '\''
-		})
-		e.strToRaw[left] = idx
-		e.rawToStr[idx] = left
+	    def := strings.TrimSpace(elem)
+	    // 'hello' = 1
+	    left, right, hascomma := strings.Cut(def, "=")
+	    if !hascomma {
+	        return errors.Errorf("bad enum definition %q", def)
+	    }
+	    left = strings.TrimSpace(left)   // 'hello'
+	    right = strings.TrimSpace(right) // 1
+	    idx, err := strconv.Atoi(right)
+	    if err != nil {
+	        return errors.Errorf("bad right side of definition %q", right)
+	    }
+	    left = strings.TrimFunc(left, func(c rune) bool {
+	        return c == '\''
+	    })
+	    // Duplicate name check (different number)
+	    if _, ok := e.strToRaw[left]; ok {
+	        return errors.Errorf("duplicate enum name %q", left)
+	    }
+	    // Duplicate number check (different name)
+	    if _, ok := e.rawToStr[idx]; ok {
+	        return errors.Errorf("duplicate enum number %d", idx)
+	    }
+	    e.strToRaw[left] = idx
+	    e.rawToStr[idx] = left
 	}
 	return nil
 }
