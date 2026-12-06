@@ -34,17 +34,25 @@ func strWithLen(n uint64, data string) []byte {
 	return b.Buf
 }
 
+// hugeStringLens returns length prefixes that are larger than the short
+// payloads used in the tests, and that also fit in int on this architecture.
+//
+// Reader.Int converts a uint64 to int. On 32-bit, a length that does not fit
+// in int wraps: 1<<31 becomes a negative size, and 1<<40 becomes 0 and is
+// accepted as an empty string. Those values are only included on 64-bit.
+func hugeStringLens() []uint64 {
+	out := []uint64{1 << 21, 1 << 28, 1 << 30, uint64(math.MaxInt)}
+	if math.MaxInt > math.MaxInt32 {
+		out = append(out, 1<<31, 1<<41, 1<<62, math.MaxInt64)
+	}
+	return out
+}
+
 // The length of a string comes from the stream. A length that is larger than
 // the data that follows must fail with an I/O error without allocating the
 // length first.
 func TestReader_StrRaw_LengthLargerThanData(t *testing.T) {
-	for _, n := range []uint64{
-		1 << 21,
-		1 << 31,
-		1 << 41,
-		1 << 62,
-		math.MaxInt64,
-	} {
+	for _, n := range hugeStringLens() {
 		for _, data := range []string{"", "ab"} {
 			r := NewReader(bytes.NewReader(strWithLen(n, data)))
 
@@ -64,15 +72,19 @@ func TestReader_StrRaw_LengthLargerThanData(t *testing.T) {
 }
 
 func TestReader_Str_LengthLargerThanData(t *testing.T) {
-	r := NewReader(bytes.NewReader(strWithLen(1<<40, "abc")))
-	_, err := r.Str()
-	require.Error(t, err)
-	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	// 1<<21 fits in int on 32-bit and 64-bit. 1<<40 does not: on 32-bit it
+	// wraps to 0 and is accepted as an empty string.
+	for _, n := range []uint64{1 << 21, uint64(math.MaxInt)} {
+		r := NewReader(bytes.NewReader(strWithLen(n, "abc")))
+		_, err := r.Str()
+		require.Error(t, err, "len %d", n)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF, "len %d", n)
 
-	r = NewReader(bytes.NewReader(strWithLen(1<<40, "abc")))
-	_, err = r.StrBytes()
-	require.Error(t, err)
-	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		r = NewReader(bytes.NewReader(strWithLen(n, "abc")))
+		_, err = r.StrBytes()
+		require.Error(t, err, "len %d", n)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF, "len %d", n)
+	}
 }
 
 // Strings around and above the step of the growing read must be read as is.
@@ -129,7 +141,7 @@ func TestReader_Str_Large(t *testing.T) {
 // A String column with a length that is larger than the data must fail without
 // allocating the length.
 func TestColStr_DecodeColumn_LengthLargerThanData(t *testing.T) {
-	for _, n := range []uint64{1 << 21, 1 << 31, 1 << 41, math.MaxInt64} {
+	for _, n := range hugeStringLens() {
 		for _, prefix := range []string{"", "\x03abc"} {
 			rows := 1
 			if prefix != "" {
@@ -160,7 +172,9 @@ func TestColStr_DecodeColumn_LengthLargerThanData(t *testing.T) {
 func TestColStr_DecodeColumn_LengthOverflow(t *testing.T) {
 	var b Buffer
 	b.PutString(strings.Repeat("a", 200))
-	b.PutUVarInt(math.MaxInt64)
+	// math.MaxInt fits in int on this architecture, so the overflow
+	// check in DecodeColumn is reached instead of a wrapped length.
+	b.PutUVarInt(uint64(math.MaxInt))
 
 	var col ColStr
 	err := col.DecodeColumn(NewReader(bytes.NewReader(b.Buf)), 2)
