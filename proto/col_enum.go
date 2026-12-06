@@ -95,16 +95,18 @@ func (e *ColEnum) Infer(t ColumnType) error {
 	if !strings.HasPrefix(t.Base().String(), "Enum") {
 		return errors.Errorf("invalid base %q to infer enum", t.Base())
 	}
-	if err := e.parse(t); err != nil {
-		return errors.Wrap(err, "parse type")
-	}
+	// Validate the base before parsing, so that a rejected type does not
+	// replace the mapping of a previous successful Infer.
 	base := t.Base()
 	switch base {
 	case ColumnTypeEnum8, ColumnTypeEnum16:
-		e.base = base
 	default:
 		return errors.Errorf("invalid base %q", base)
 	}
+	if err := e.parse(t); err != nil {
+		return errors.Wrap(err, "parse type")
+	}
+	e.base = base
 	e.t = t
 	return nil
 }

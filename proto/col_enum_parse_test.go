@@ -63,3 +63,14 @@ func TestColEnum_Infer_FailedKeepsNoState(t *testing.T) {
 	require.Equal(t, map[int]string{1: "a", 2: "b"}, e.rawToStr)
 	require.Equal(t, map[string]int{"a": 1, "b": 2}, e.strToRaw)
 }
+
+// An Enum type with an unsupported base must not replace the mapping of a
+// previous successful Infer.
+func TestColEnum_Infer_InvalidBaseKeepsState(t *testing.T) {
+	var e ColEnum
+	require.NoError(t, e.Infer("Enum8('a' = 1, 'b' = 2)"))
+	require.Error(t, e.Infer("Enum32('c' = 3)"))
+	require.Equal(t, map[int]string{1: "a", 2: "b"}, e.rawToStr)
+	require.Equal(t, map[string]int{"a": 1, "b": 2}, e.strToRaw)
+	require.Equal(t, ColumnType("Enum8('a' = 1, 'b' = 2)"), e.t)
+}
