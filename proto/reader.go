@@ -100,6 +100,39 @@ func (r *Reader) StrLen() (int, error) {
 	return n, nil
 }
 
+// maxStrPrealloc is the largest string buffer that is allocated before the
+// string data arrives. A longer string is read in growing steps, so a length
+// prefix that is larger than the data that follows (for example from a corrupt
+// stream or a proxy) fails with an I/O error instead of allocating the whole
+// length first.
+const maxStrPrealloc = 1 << 20 // 1 MiB
+
+// appendRead reads exactly n bytes from r and appends them to buf.
+//
+// Memory for the bytes is allocated in steps of at most max(maxStrPrealloc,
+// bytes read so far), so the allocation follows the data that arrives, not n.
+// A read error is returned, with the bytes read so far kept in the result.
+func appendRead(r io.Reader, buf []byte, n int) ([]byte, error) {
+	start := len(buf)
+	for len(buf)-start < n {
+		got := len(buf) - start
+		step := n - got
+		if limit := max(got, maxStrPrealloc); step > limit {
+			step = limit
+		}
+		if cap(buf)-len(buf) >= step {
+			buf = buf[:len(buf)+step]
+		} else {
+			buf = append(buf, make([]byte, step)...)
+		}
+		read, err := io.ReadFull(r, buf[len(buf)-step:])
+		if err != nil {
+			return buf[:len(buf)-step+read], err
+		}
+	}
+	return buf, nil
+}
+
 // StrRaw decodes string to internal buffer and returns it directly.
 //
 // Do not retain returned slice.
@@ -108,8 +141,9 @@ func (r *Reader) StrRaw() ([]byte, error) {
 	if err != nil {
 		return nil, errors.Wrap(err, "read length")
 	}
-	r.b.Ensure(n)
-	if _, err := io.ReadFull(r.data, r.b.Buf); err != nil {
+	buf, err := appendRead(r.data, r.b.Buf[:0], n)
+	r.b.Buf = buf
+	if err != nil {
 		return nil, errors.Wrap(err, "read str")
 	}
 
