@@ -52,41 +52,42 @@ func (e *ColEnum) AppendArr(vs []string) {
 }
 
 func (e *ColEnum) parse(t ColumnType) error {
-	if e.rawToStr == nil {
-		e.rawToStr = map[int]string{}
-	}
-	if e.strToRaw == nil {
-		e.strToRaw = map[string]int{}
-	}
+	// Build the mapping in fresh maps and publish it only on success. A ColEnum
+	// is re-inferred for every data block (and every query) it is reused for,
+	// so entries of a previous parse must not count as duplicates, and a failed
+	// parse must not leave partial entries behind.
+	rawToStr := map[int]string{}
+	strToRaw := map[string]int{}
 
 	elements := t.Elem().String()
 	for _, elem := range strings.Split(elements, ",") {
-	    def := strings.TrimSpace(elem)
-	    // 'hello' = 1
-	    left, right, hascomma := strings.Cut(def, "=")
-	    if !hascomma {
-	        return errors.Errorf("bad enum definition %q", def)
-	    }
-	    left = strings.TrimSpace(left)   // 'hello'
-	    right = strings.TrimSpace(right) // 1
-	    idx, err := strconv.Atoi(right)
-	    if err != nil {
-	        return errors.Errorf("bad right side of definition %q", right)
-	    }
-	    left = strings.TrimFunc(left, func(c rune) bool {
-	        return c == '\''
-	    })
-	    // Duplicate name check (different number)
-	    if _, ok := e.strToRaw[left]; ok {
-	        return errors.Errorf("duplicate enum name %q", left)
-	    }
-	    // Duplicate number check (different name)
-	    if _, ok := e.rawToStr[idx]; ok {
-	        return errors.Errorf("duplicate enum number %d", idx)
-	    }
-	    e.strToRaw[left] = idx
-	    e.rawToStr[idx] = left
+		def := strings.TrimSpace(elem)
+		// 'hello' = 1
+		left, right, hascomma := strings.Cut(def, "=")
+		if !hascomma {
+			return errors.Errorf("bad enum definition %q", def)
+		}
+		left = strings.TrimSpace(left)   // 'hello'
+		right = strings.TrimSpace(right) // 1
+		idx, err := strconv.Atoi(right)
+		if err != nil {
+			return errors.Errorf("bad right side of definition %q", right)
+		}
+		left = strings.TrimFunc(left, func(c rune) bool {
+			return c == '\''
+		})
+		// All names and all numbers of an enum must be different.
+		if _, ok := strToRaw[left]; ok {
+			return errors.Errorf("duplicate enum name %q", left)
+		}
+		if _, ok := rawToStr[idx]; ok {
+			return errors.Errorf("duplicate enum number %d", idx)
+		}
+		strToRaw[left] = idx
+		rawToStr[idx] = left
 	}
+	e.rawToStr = rawToStr
+	e.strToRaw = strToRaw
 	return nil
 }
 
