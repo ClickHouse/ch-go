@@ -179,3 +179,20 @@ func BenchmarkColTuple_EncodeColumn(b *testing.B) {
 		data.EncodeColumn(&buf)
 	}
 }
+
+func TestColTuple_DecodeColumn_Empty(t *testing.T) {
+	// Tuple(Tuple(), UInt8) with 2 rows: placeholder bytes, then the UInt8 values.
+	data := []byte{0x30, 0x30, 7, 8, 0xff}
+	var u ColUInt8
+	col := ColTuple{ColTuple{}, &u}
+	r := NewReader(bytes.NewReader(data))
+	require.NoError(t, col.DecodeColumn(r, 2))
+	require.Equal(t, ColUInt8{7, 8}, u)
+
+	// The next byte is not consumed.
+	b, err := r.ReadByte()
+	require.NoError(t, err)
+	require.Equal(t, byte(0xff), b)
+
+	require.Error(t, ColTuple{}.DecodeColumn(NewReader(bytes.NewReader([]byte{0x30})), 2))
+}
