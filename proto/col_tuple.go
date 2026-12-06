@@ -148,6 +148,14 @@ func (c ColTuple) Rows() int {
 }
 
 func (c ColTuple) DecodeColumn(r *Reader, rows int) error {
+	if len(c) == 0 {
+		// Tuple() has no element streams, the server writes one placeholder
+		// byte per row, like for Nothing.
+		if _, err := r.ReadRaw(rows); err != nil {
+			return errors.Wrap(err, "placeholder")
+		}
+		return nil
+	}
 	for i, v := range c {
 		if err := v.DecodeColumn(r, rows); err != nil {
 			return errors.Wrapf(err, "[%d]", i)
