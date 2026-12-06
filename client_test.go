@@ -3,6 +3,7 @@ package ch
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"runtime"
 	"strings"
@@ -189,4 +190,27 @@ func TestExceptionUnwrap(t *testing.T) {
 	if !errors.Is(flat, proto.ErrReadonly) {
 		t.Fatal("flat exception must be the error code it represents")
 	}
+}
+
+type recordDialer struct{ conn net.Conn }
+
+func (d *recordDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+	d.conn = c
+	return c, err
+}
+
+func TestDial_ClosesConnectionOnHandshakeFailure(t *testing.T) {
+	opt := testServer(t)
+	d := &recordDialer{}
+	opt.Dialer = d
+	opt.Database = "ch_go_no_such_database"
+
+	_, err := Dial(context.Background(), opt)
+	require.Error(t, err)
+	require.True(t, IsErr(err, proto.ErrUnknownDatabase), "%v", err)
+
+	require.NotNil(t, d.conn)
+	_, err = d.conn.Write([]byte{0})
+	require.ErrorIs(t, err, net.ErrClosed)
 }
