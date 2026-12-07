@@ -145,10 +145,18 @@ func TestColumnType_ConflictsWhitespace(t *testing.T) {
 		{"Tuple\t(Int8, String)", "Tuple(Int8,String)"},
 		{"FixedString (16)", "FixedString(16)"},
 		{"QBit (Float32, 8)", "QBit(Float32, 8)"},
+		{"Tuple (`it's a` Int8, `x (y)` String)", "Tuple(`it's a` Int8, `x (y)` String)"},
+		{"Tuple (\"it's a\" Int8, \"x (y)\" String)", "Tuple(\"it's a\" Int8, \"x (y)\" String)"},
+		{"Tuple (`a\\`b (c)` Int8)", "Tuple(`a\\`b (c)` Int8)"},
+		{"Tuple (`a``b (c)` Int8)", "Tuple(`a``b (c)` Int8)"},
+		{"Tuple (`a\"b` Int8, `c (d)` Int8)", "Tuple(`a\"b` Int8, `c (d)` Int8)"},
 	} {
 		require.Falsef(t, tc.a.Conflicts(tc.b), "%q vs %q", tc.a, tc.b)
 	}
 	require.True(t, ColumnType("Array (Int8)").Conflicts("Array(String)"))
 	require.True(t, ColumnType("Map (String, String)").Conflicts("Map(String, Int8)"))
 	require.True(t, ColumnType("FixedString (16)").Conflicts("FixedString(8)"))
+	require.True(t, ColumnType("Tuple(`x (y)` Int8)").Conflicts("Tuple(`x(y)` Int8)"))
+	require.True(t, ColumnType("Tuple(\"x (y)\" Int8)").Conflicts("Tuple(\"x(y)\" Int8)"))
+	require.True(t, ColumnType("Tuple(`it's (a)` Int8)").Conflicts("Tuple(`it's(a)` Int8)"))
 }

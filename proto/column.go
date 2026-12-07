@@ -98,27 +98,31 @@ func (c ColumnType) withoutSpaceBeforeParen() ColumnType {
 }
 
 // withoutSpaceBeforeParens removes the whitespace before each "(" outside
-// quoted strings, for example Map(String, Array(Int8)) for "Map (String, Array (Int8))".
+// quoted strings and quoted names, for example Map(String, Array(Int8)) for
+// "Map (String, Array (Int8))".
+//
+// A quote is ', ` or ". A backslash escapes the next byte inside a quote.
+// A doubled quote closes and opens the span again, so the state stays correct.
 func (c ColumnType) withoutSpaceBeforeParens() ColumnType {
 	var (
-		v      = string(c)
-		b      strings.Builder
-		quoted bool
+		v     = string(c)
+		b     strings.Builder
+		quote byte
 	)
 	b.Grow(len(v))
 	for i := 0; i < len(v); i++ {
 		switch ch := v[i]; {
-		case quoted:
+		case quote != 0:
 			if ch == '\\' && i+1 < len(v) {
 				b.WriteByte(ch)
 				i++
 				ch = v[i]
-			} else if ch == '\'' {
-				quoted = false
+			} else if ch == quote {
+				quote = 0
 			}
 			b.WriteByte(ch)
-		case ch == '\'':
-			quoted = true
+		case ch == '\'' || ch == '`' || ch == '"':
+			quote = ch
 			b.WriteByte(ch)
 		case ch == '(':
 			trimmed := strings.TrimRight(b.String(), typeSpace)
