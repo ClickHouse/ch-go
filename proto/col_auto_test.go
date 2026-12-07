@@ -67,3 +67,32 @@ func TestColAuto_Infer(t *testing.T) {
 		require.Equal(t, 0, r.Data.Rows())
 	}
 }
+
+func TestColAuto_InferWhitespace(t *testing.T) {
+	for _, tc := range []struct{ t, same ColumnType }{
+		{"Array (Int8)", "Array(Int8)"},
+		{"Nullable\t(Int8)", "Nullable(Int8)"},
+		{"LowCardinality (String)", "LowCardinality(String)"},
+		{"Decimal (9, 2)", "Decimal(9, 2)"},
+		{"Enum8 ('a' = 1)", "Enum8('a' = 1)"},
+		{"DateTime ('UTC')", "DateTime('UTC')"},
+		{"DateTime64 (3)", "DateTime64(3)"},
+		{"FixedString (8)", "FixedString(8)"},
+		{"Map (String, String)", "Map(String, String)"},
+		{"Array(Nullable (Int8))", "Array(Nullable(Int8))"},
+	} {
+		t.Run(tc.t.String(), func(t *testing.T) {
+			var want, got ColAuto
+			require.NoError(t, want.Infer(tc.same))
+			require.NoError(t, got.Infer(tc.t))
+			require.IsType(t, want.Data, got.Data)
+			require.Equal(t, tc.t, got.Type())
+		})
+	}
+}
+
+func TestColEnum_InferWhitespace(t *testing.T) {
+	var e ColEnum
+	require.NoError(t, e.Infer("Enum8 ('a' = 1)"))
+	require.Equal(t, ColumnTypeEnum8, e.base)
+}

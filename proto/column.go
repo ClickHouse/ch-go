@@ -81,7 +81,20 @@ func (c ColumnType) Base() ColumnType {
 	if start <= 0 || end <= 0 || end < start {
 		return c
 	}
-	return c[:start]
+	return ColumnType(strings.TrimRight(string(c[:start]), typeSpace))
+}
+
+// typeSpace is the whitespace that the server accepts before "(" in a type name.
+const typeSpace = " \t\r\n"
+
+// withoutSpaceBeforeParen returns c without the whitespace before "(",
+// for example Array(Int8) for "Array (Int8)".
+func (c ColumnType) withoutSpaceBeforeParen() ColumnType {
+	start := strings.IndexByte(string(c), '(')
+	if start <= 0 {
+		return c
+	}
+	return ColumnType(strings.TrimRight(string(c[:start]), typeSpace)) + c[start:]
 }
 
 // reduces Decimal(P, ...) to Decimal32/Decimal64/Decimal128/Decimal256

@@ -111,3 +111,36 @@ func TestColumnType_Elem(t *testing.T) {
 		})
 	})
 }
+
+func TestColumnType_BaseWhitespace(t *testing.T) {
+	for _, tc := range []struct {
+		t    ColumnType
+		base ColumnType
+		elem ColumnType
+	}{
+		{"Array (Int8)", ColumnTypeArray, "Int8"},
+		{"Nullable\t(Int8)", ColumnTypeNullable, "Int8"},
+		{"Nullable\n(Int8)", ColumnTypeNullable, "Int8"},
+		{"Decimal (9, 2)", ColumnTypeDecimal, "9, 2"},
+		{"Enum8 ('a' = 1)", ColumnTypeEnum8, "'a' = 1"},
+	} {
+		t.Run(tc.t.String(), func(t *testing.T) {
+			require.Equal(t, tc.base, tc.t.Base())
+			require.Equal(t, tc.elem, tc.t.Elem())
+		})
+	}
+}
+
+func TestColumnType_ConflictsWhitespace(t *testing.T) {
+	for _, tc := range []struct{ a, b ColumnType }{
+		{"Array (Int8)", "Array(Int8)"},
+		{"Array(Int8)", "Array (Int8)"},
+		{"Nullable\t(Int8)", "Nullable(Int8)"},
+		{"Array(Nullable (Int8))", "Array(Nullable(Int8))"},
+		{"Decimal (9, 2)", "Decimal(9, 2)"},
+		{"Enum8 ('a' = 1)", "Enum8('a' = 1)"},
+	} {
+		require.Falsef(t, tc.a.Conflicts(tc.b), "%q vs %q", tc.a, tc.b)
+	}
+	require.True(t, ColumnType("Array (Int8)").Conflicts("Array(String)"))
+}
