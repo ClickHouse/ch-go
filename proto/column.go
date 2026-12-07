@@ -97,6 +97,41 @@ func (c ColumnType) withoutSpaceBeforeParen() ColumnType {
 	return ColumnType(strings.TrimRight(string(c[:start]), typeSpace)) + c[start:]
 }
 
+// withoutSpaceBeforeParens removes the whitespace before each "(" outside
+// quoted strings, for example Map(String, Array(Int8)) for "Map (String, Array (Int8))".
+func (c ColumnType) withoutSpaceBeforeParens() ColumnType {
+	var (
+		v      = string(c)
+		b      strings.Builder
+		quoted bool
+	)
+	b.Grow(len(v))
+	for i := 0; i < len(v); i++ {
+		switch ch := v[i]; {
+		case quoted:
+			if ch == '\\' && i+1 < len(v) {
+				b.WriteByte(ch)
+				i++
+				ch = v[i]
+			} else if ch == '\'' {
+				quoted = false
+			}
+			b.WriteByte(ch)
+		case ch == '\'':
+			quoted = true
+			b.WriteByte(ch)
+		case ch == '(':
+			trimmed := strings.TrimRight(b.String(), typeSpace)
+			b.Reset()
+			b.WriteString(trimmed)
+			b.WriteByte(ch)
+		default:
+			b.WriteByte(ch)
+		}
+	}
+	return ColumnType(b.String())
+}
+
 // reduces Decimal(P, ...) to Decimal32/Decimal64/Decimal128/Decimal256
 // returns c if any errors occur during conversion
 func (c ColumnType) decimalDowncast() ColumnType {
@@ -149,7 +184,7 @@ func (c ColumnType) Conflicts(b ColumnType) bool {
 		return false
 	}
 
-	if c.normalizeCommas() == b.normalizeCommas() {
+	if c.normalizeCommas().withoutSpaceBeforeParens() == b.normalizeCommas().withoutSpaceBeforeParens() {
 		return false
 	}
 	switch cBase {
