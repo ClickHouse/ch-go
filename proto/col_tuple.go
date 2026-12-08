@@ -141,10 +141,19 @@ func (c ColTuple) First() Column {
 }
 
 func (c ColTuple) Rows() int {
-	if f := c.First(); f != nil {
-		return f.Rows()
+	for _, v := range c {
+		// An empty Tuple() element holds no rows of its own.
+		if isEmptyTuple(v) {
+			continue
+		}
+		return v.Rows()
 	}
 	return 0
+}
+
+func isEmptyTuple(c Column) bool {
+	t, ok := c.(ColTuple)
+	return ok && len(t) == 0
 }
 
 func (c ColTuple) DecodeColumn(r *Reader, rows int) error {
@@ -171,13 +180,26 @@ func (c ColTuple) Reset() {
 }
 
 func (c ColTuple) EncodeColumn(b *Buffer) {
+	rows := c.Rows()
 	for _, v := range c {
+		if isEmptyTuple(v) {
+			// One placeholder byte per row, which DecodeColumn reads back.
+			b.Buf = append(b.Buf, make([]byte, rows)...)
+			continue
+		}
 		v.EncodeColumn(b)
 	}
 }
 
 func (c ColTuple) WriteColumn(w *Writer) {
+	rows := c.Rows()
 	for _, v := range c {
+		if isEmptyTuple(v) {
+			w.ChainBuffer(func(b *Buffer) {
+				b.Buf = append(b.Buf, make([]byte, rows)...)
+			})
+			continue
+		}
 		v.WriteColumn(w)
 	}
 }
