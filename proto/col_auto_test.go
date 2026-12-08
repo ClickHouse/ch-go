@@ -104,3 +104,20 @@ func TestColAuto_InferDateTimePrecision(t *testing.T) {
 
 	require.Error(t, new(ColAuto).Infer("DateTime(10)"))
 }
+
+func TestColAuto_InferDateTimePrecisionChange(t *testing.T) {
+	// DateTime(3) and DateTime have different widths, so a new Infer must replace the column.
+	var c ColAuto
+	require.NoError(t, c.Infer("DateTime(3)"))
+	require.IsType(t, &ColDateTime64{}, c.Data)
+
+	require.NoError(t, c.Infer("DateTime"))
+	require.IsType(t, &ColDateTime{}, c.Data)
+	require.Equal(t, ColumnType("DateTime"), c.Type())
+
+	require.NoError(t, c.Infer("DateTime(6, 'UTC')"))
+	require.IsType(t, &ColDateTime64{}, c.Data)
+
+	require.NoError(t, c.Infer("DateTime(0, 'UTC')"))
+	require.IsType(t, &ColDateTime{}, c.Data)
+}
