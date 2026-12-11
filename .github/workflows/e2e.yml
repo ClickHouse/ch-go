@@ -5,6 +5,8 @@ on:
     branches:
       - main
   pull_request:
+  schedule:
+    - cron: "37 1 * * *" # daily 01:37 UTC
   workflow_dispatch:
 
 jobs:
