@@ -67,3 +67,34 @@ func TestColAuto_Infer(t *testing.T) {
 		require.Equal(t, 0, r.Data.Rows())
 	}
 }
+
+func TestColAuto_InferDateTime64Whitespace(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		input ColumnType
+		want  ColumnType
+	}{
+		{"tab after comma", "DateTime64(3,\t'UTC')", "DateTime64(3, 'UTC')"},
+		{"line feed before closing parenthesis", "DateTime64(3\n)", "DateTime64(3)"},
+		{"carriage return after zone", "DateTime64(3, 'UTC'\r)", "DateTime64(3, 'UTC')"},
+		{"form feed before precision", "DateTime64(\f3)", "DateTime64(3)"},
+		{"vertical tab after precision", "DateTime64(3\v)", "DateTime64(3)"},
+		{"nested column", "Array(Nullable(DateTime64(\t3\r,\v'UTC'\f)))", "Array(Nullable(DateTime64(3, 'UTC')))"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var c ColAuto
+			require.NoError(t, c.Infer(tc.input))
+			require.Equal(t, tc.want, c.Data.Type())
+		})
+	}
+}
+
+func TestColAuto_InferDateTime64RejectsInvalidArguments(t *testing.T) {
+	for _, input := range []ColumnType{
+		"DateTime64(\t10)",
+		"DateTime64(3, '\tUTC')",
+	} {
+		var c ColAuto
+		require.Error(t, c.Infer(input), "%q", input)
+	}
+}
