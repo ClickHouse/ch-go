@@ -232,13 +232,9 @@ func TestColVariant_Prepare(t *testing.T) {
 		require.NoError(t, new(ColVariant).Prepare())
 		require.NoError(t, newVariantInt64Str().Prepare())
 	})
-	t.Run("Unsorted", func(t *testing.T) {
-		v := &ColVariant{Elements: []Column{new(ColStr), new(ColInt64)}}
-		require.Error(t, v.Prepare())
-	})
-	t.Run("Duplicate", func(t *testing.T) {
-		v := &ColVariant{Elements: []Column{new(ColInt64), new(ColInt64)}}
-		require.Error(t, v.Prepare())
+	t.Run("OrderNotChecked", func(t *testing.T) {
+		require.NoError(t, (&ColVariant{Elements: []Column{new(ColStr), new(ColInt64)}}).Prepare())
+		require.NoError(t, (&ColVariant{Elements: []Column{new(ColInt64), new(ColInt64)}}).Prepare())
 	})
 	t.Run("TooMany", func(t *testing.T) {
 		v := new(ColVariant)
@@ -792,5 +788,38 @@ func TestColVariant_DecodeColumnReplaceElements(t *testing.T) {
 			require.Equal(t, 0, e.Rows(), "[%d]", i)
 		}
 		require.Empty(t, dec.Elements[0].(*ColArr[int8]).Offsets)
+	})
+}
+
+func TestColVariant_ServerOrder(t *testing.T) {
+	const typ = ColumnType("Variant(Decimal(18, 2), Decimal(9, 2))")
+
+	t.Run("Ok", func(t *testing.T) {
+		v := new(ColVariant)
+		d64 := AddVariant[Decimal64](v, new(ColDecimal64))
+		d32 := AddVariant[Decimal32](v, new(ColDecimal32))
+		require.NoError(t, v.Infer(typ))
+
+		d64.Append(123456)
+		d32.Append(-150)
+		v.Append(VariantNull)
+		require.NoError(t, v.Prepare())
+	})
+	t.Run("Auto", func(t *testing.T) {
+		var c ColAuto
+		require.NoError(t, c.Infer(typ))
+
+		v, ok := c.Data.(*ColVariant)
+		require.True(t, ok, "%T", c.Data)
+		require.IsType(t, new(ColDecimal64), v.Elements[0])
+		require.IsType(t, new(ColDecimal32), v.Elements[1])
+
+		VariantElement[Decimal64]{Data: v.Elements[0].(*ColDecimal64), D: 0, V: v}.Append(1)
+		VariantElement[Decimal32]{Data: v.Elements[1].(*ColDecimal32), D: 1, V: v}.Append(2)
+		require.NoError(t, c.Prepare())
+	})
+	t.Run("Swapped", func(t *testing.T) {
+		v := &ColVariant{Elements: []Column{new(ColDecimal32), new(ColDecimal64)}}
+		require.Error(t, v.Infer(typ))
 	})
 }

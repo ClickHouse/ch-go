@@ -942,6 +942,40 @@ func TestClient_Query(t *testing.T) {
 			require.Equal(t, []string{"a", "1"}, arr.Row(1))
 		})
 	})
+	t.Run("SelectVariantDecimal", func(t *testing.T) {
+		t.Parallel()
+		conn := ConnOpt(t, Options{
+			Settings: []Setting{
+				// Required on 24.x, obsolete and enabled by default since 25.3.
+				SettingInt("allow_experimental_variant_type", 1),
+				SettingInt("allow_suspicious_variant_types", 1),
+			},
+		})
+		if v := conn.ServerInfo(); v.Major < 24 {
+			t.Skipf("Variant unsupported on %d.%d", v.Major, v.Minor)
+		}
+
+		// Server orders variants by its type names: Decimal(18, 2) before Decimal(9, 2).
+		var v proto.ColVariant
+		d64 := proto.AddVariant[proto.Decimal64](&v, new(proto.ColDecimal64))
+		d32 := proto.AddVariant[proto.Decimal32](&v, new(proto.ColDecimal32))
+
+		const typ = "Variant(Decimal(9, 2), Decimal(18, 2))"
+		require.NoError(t, conn.Do(ctx, Query{
+			Body: "SELECT multiIf(" +
+				"number = 0, CAST(toDecimal32(1.5, 2) AS " + typ + "), " +
+				"number = 1, CAST(toDecimal64(123456789.25, 2) AS " + typ + "), " +
+				"NULL) AS v FROM numbers(3)",
+			Result: proto.Results{
+				{Name: "v", Data: &v},
+			},
+		}), "select")
+
+		require.Equal(t, 3, v.Rows())
+		require.Equal(t, []proto.VariantDiscr{d32.D, d64.D, proto.VariantNull}, []proto.VariantDiscr{v.Row(0), v.Row(1), v.Row(2)})
+		require.Equal(t, proto.Decimal32(150), d32.Row(0))
+		require.Equal(t, proto.Decimal64(12345678925), d64.Row(1))
+	})
 	t.Run("InsertVariant", func(t *testing.T) {
 		t.Parallel()
 		conn := ConnOpt(t, Options{

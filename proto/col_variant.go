@@ -13,7 +13,8 @@ type (
 	// Values are stored sparsely: Elements[d] holds only rows of variant d,
 	// RowOffset(i) is position of row i in Elements[Row(i)].
 	ColVariant struct {
-		// Elements sorted by Type() and unique, as ClickHouse orders them.
+		// Elements in ClickHouse order: sorted by server type name, which can
+		// differ from Type(), e.g. Decimal(18, 2) is before Decimal(9, 2).
 		Elements []Column
 
 		discr   ColUInt8
@@ -183,8 +184,9 @@ func (c *ColVariant) Infer(t ColumnType) error {
 	return nil
 }
 
-// Prepare checks Elements are sorted and unique, and each has values for all
-// its rows.
+// Prepare checks each element has values for all its rows.
+//
+// Order of Elements is checked by Infer against the server type.
 func (c *ColVariant) Prepare() error {
 	if len(c.Elements) > maxVariants {
 		return errors.Errorf("%d variants exceed maximum of %d", len(c.Elements), maxVariants)
@@ -198,8 +200,6 @@ func (c *ColVariant) Prepare() error {
 		}
 	}
 
-	var prev ColumnType
-
 	for i, e := range c.Elements {
 		if v, ok := e.(Preparable); ok {
 			if err := v.Prepare(); err != nil {
@@ -207,17 +207,9 @@ func (c *ColVariant) Prepare() error {
 			}
 		}
 
-		et := e.Type()
-
-		if i > 0 && prev >= et {
-			return errors.Errorf("[%d] %s after %s: elements must be sorted by type and unique", i, et, prev)
-		}
-
 		if c.counts[i] != e.Rows() {
-			return errors.Errorf("[%d] %s: %d rows for %d discriminators", i, et, e.Rows(), c.counts[i])
+			return errors.Errorf("[%d] %s: %d rows for %d discriminators", i, e.Type(), e.Rows(), c.counts[i])
 		}
-
-		prev = et
 	}
 
 	return nil
@@ -280,7 +272,7 @@ func (c *ColVariant) DecodeColumn(r *Reader, rows int) error {
 }
 
 // AddVariant appends col to v.Elements and returns typed access to it.
-// Elements must be added sorted by Type(), as ClickHouse orders them.
+// Elements must be added in ClickHouse order, see ColVariant.Elements.
 func AddVariant[T any](v *ColVariant, col ColumnOf[T]) VariantElement[T] {
 	v.Elements = append(v.Elements, col)
 
