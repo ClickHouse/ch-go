@@ -2,7 +2,9 @@ package ch
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
+	"net"
 	"os"
 	"runtime"
 	"strings"
@@ -189,4 +191,43 @@ func TestExceptionUnwrap(t *testing.T) {
 	if !errors.Is(flat, proto.ErrReadonly) {
 		t.Fatal("flat exception must be the error code it represents")
 	}
+}
+
+// recordDialer keeps the TCP connection it opens, and does the TLS handshake itself
+// when tls is set, because Dial accepts only a *net.Dialer together with Options.TLS.
+type recordDialer struct {
+	tls  *tls.Config
+	conn net.Conn
+}
+
+func (d *recordDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	d.conn = c
+	if d.tls == nil {
+		return c, nil
+	}
+	cfg := d.tls.Clone()
+	if cfg.ServerName == "" {
+		cfg.ServerName, _, _ = net.SplitHostPort(addr)
+	}
+	return tls.Client(c, cfg), nil
+}
+
+func TestDial_ClosesConnectionOnHandshakeFailure(t *testing.T) {
+	opt := testServer(t)
+	d := &recordDialer{tls: opt.TLS}
+	opt.TLS = nil
+	opt.Dialer = d
+	opt.Database = "ch_go_no_such_database"
+
+	_, err := Dial(context.Background(), opt)
+	require.Error(t, err)
+	require.True(t, IsErr(err, proto.ErrUnknownDatabase), "%v", err)
+
+	require.NotNil(t, d.conn)
+	_, err = d.conn.Write([]byte{0})
+	require.ErrorIs(t, err, net.ErrClosed)
 }
