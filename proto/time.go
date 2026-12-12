@@ -59,7 +59,14 @@ func ParseTime32(s string) (Time32, error) {
 		return 0, err
 	}
 
-	totalSeconds := int32(hours*3600 + minutes*60 + seconds)
+	// Valid ClickHouse Time range is [-999:59:59, 999:59:59] = [-3599999, 3599999] seconds.
+	// Use int64 for calculation to avoid overflow during multiplication.
+	const maxTime32 = 3599999
+	const minTime32 = -3599999
+	totalSeconds := int64(hours)*3600 + int64(minutes)*60 + int64(seconds)
+	if totalSeconds > maxTime32 || totalSeconds < minTime32 {
+		return 0, fmt.Errorf("time %s out of range for Time32: must be in [-999:59:59, 999:59:59]", s)
+	}
 	return Time32(totalSeconds), nil
 }
 
@@ -113,9 +120,19 @@ func ParseTime64(s string) (Time64, error) {
 	return Time64(totalSeconds*1e9 + fractional), nil
 }
 
-// IntoTime32 converts time.Druation into Time32 up to seconds precision.
+// IntoTime32 converts time.Duration into Time32 up to seconds precision.
 func IntoTime32(t time.Duration) Time32 {
-	return Time32(int(t.Seconds()))
+	// Valid ClickHouse Time range is [-999:59:59, 999:59:59] = [-3599999, 3599999] seconds.
+	const maxTime32 = 3599999
+	const minTime32 = -3599999
+	seconds := int64(t.Seconds())
+	if seconds > maxTime32 {
+		return Time32(maxTime32)
+	}
+	if seconds < minTime32 {
+		return Time32(minTime32)
+	}
+	return Time32(seconds)
 }
 
 // IntoTime64 converts time.Duration to Time64 up to nanoseconds precision
