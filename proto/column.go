@@ -134,6 +134,18 @@ func (c ColumnType) Conflicts(b ColumnType) bool {
 	switch cBase {
 	case ColumnTypeEnum8, ColumnTypeEnum16:
 		return false
+	case ColumnTypeVariant:
+		cs, bs := c.Elem(), b.Elem()
+		var ci, bi int
+		for ci < len(cs) && bi < len(bs) {
+			var ce, be ColumnType
+			ce, ci = nextElem(cs, ci)
+			be, bi = nextElem(bs, bi)
+			if ce.Conflicts(be) {
+				return true
+			}
+		}
+		return ci < len(cs) || bi < len(bs)
 	}
 
 	if c.normalizeCommas() == b.normalizeCommas() {
@@ -193,6 +205,55 @@ func (c ColumnType) Elem() ColumnType {
 		return ""
 	}
 	return c[start+1 : end]
+}
+
+// Elems splits Elem() by top level commas, respecting nested parentheses,
+// quoted strings and identifiers.
+func (c ColumnType) Elems() []ColumnType {
+	var out []ColumnType
+
+	elem := c.Elem()
+
+	for st := 0; st < len(elem); {
+		var e ColumnType
+
+		e, st = nextElem(elem, st)
+		out = append(out, e)
+	}
+
+	return out
+}
+
+// nextElem returns comma separated element of s starting at st and position
+// after its comma.
+func nextElem(s ColumnType, st int) (elem ColumnType, i int) {
+	var (
+		depth int
+		quote byte
+	)
+
+	for i = st; i < len(s); i++ {
+		ch := s[i]
+
+		switch {
+		case quote != 0 && ch == '\\':
+			i++
+		case quote != 0:
+			if ch == quote {
+				quote = 0
+			}
+		case ch == '\'' || ch == '"' || ch == '`':
+			quote = ch
+		case ch == '(':
+			depth++
+		case ch == ')':
+			depth--
+		case ch == ',' && depth == 0:
+			return ColumnType(strings.TrimSpace(string(s[st:i]))), i + 1
+		}
+	}
+
+	return ColumnType(strings.TrimSpace(string(s[st:]))), len(s)
 }
 
 // IsArray reports whether ColumnType is composite.
@@ -255,6 +316,7 @@ const (
 	ColumnTypeNothing        ColumnType = "Nothing"
 	ColumnTypeJSON           ColumnType = "JSON"
 	ColumnTypeQBit           ColumnType = "QBit"
+	ColumnTypeVariant        ColumnType = "Variant"
 )
 
 // colWrap wraps Column with type t.
