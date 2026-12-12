@@ -21,7 +21,8 @@ func (c *ColAuto) Infer(t ColumnType) error {
 		c.DataType = t // update subtype if needed
 		return nil
 	}
-	if v := inferGenerated(t); v != nil {
+	name := t.withoutSpaceBeforeParen()
+	if v := inferGenerated(name); v != nil {
 		c.Data = v
 		c.DataType = t
 		return nil
@@ -35,7 +36,7 @@ func (c *ColAuto) Infer(t ColumnType) error {
 		c.DataType = t
 		return nil
 	}
-	switch t {
+	switch name {
 	case ColumnTypeNothing:
 		c.Data = new(ColNothing)
 	case ColumnTypeString:

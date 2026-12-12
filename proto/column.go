@@ -81,7 +81,59 @@ func (c ColumnType) Base() ColumnType {
 	if start <= 0 || end <= 0 || end < start {
 		return c
 	}
-	return c[:start]
+	return ColumnType(strings.TrimRight(string(c[:start]), typeSpace))
+}
+
+// typeSpace is the whitespace that the server accepts before "(" in a type name.
+const typeSpace = " \t\r\n"
+
+// withoutSpaceBeforeParen returns c without the whitespace before "(",
+// for example Array(Int8) for "Array (Int8)".
+func (c ColumnType) withoutSpaceBeforeParen() ColumnType {
+	start := strings.IndexByte(string(c), '(')
+	if start <= 0 {
+		return c
+	}
+	return ColumnType(strings.TrimRight(string(c[:start]), typeSpace)) + c[start:]
+}
+
+// withoutSpaceBeforeParens removes the whitespace before each "(" outside
+// quoted strings and quoted names, for example Map(String, Array(Int8)) for
+// "Map (String, Array (Int8))".
+//
+// A quote is ', ` or ". A backslash escapes the next byte inside a quote.
+// A doubled quote closes and opens the span again, so the state stays correct.
+func (c ColumnType) withoutSpaceBeforeParens() ColumnType {
+	var (
+		v     = string(c)
+		b     strings.Builder
+		quote byte
+	)
+	b.Grow(len(v))
+	for i := 0; i < len(v); i++ {
+		switch ch := v[i]; {
+		case quote != 0:
+			if ch == '\\' && i+1 < len(v) {
+				b.WriteByte(ch)
+				i++
+				ch = v[i]
+			} else if ch == quote {
+				quote = 0
+			}
+			b.WriteByte(ch)
+		case ch == '\'' || ch == '`' || ch == '"':
+			quote = ch
+			b.WriteByte(ch)
+		case ch == '(':
+			trimmed := strings.TrimRight(b.String(), typeSpace)
+			b.Reset()
+			b.WriteString(trimmed)
+			b.WriteByte(ch)
+		default:
+			b.WriteByte(ch)
+		}
+	}
+	return ColumnType(b.String())
 }
 
 // reduces Decimal(P, ...) to Decimal32/Decimal64/Decimal128/Decimal256
@@ -136,7 +188,7 @@ func (c ColumnType) Conflicts(b ColumnType) bool {
 		return false
 	}
 
-	if c.normalizeCommas() == b.normalizeCommas() {
+	if c.normalizeCommas().withoutSpaceBeforeParens() == b.normalizeCommas().withoutSpaceBeforeParens() {
 		return false
 	}
 	switch cBase {
