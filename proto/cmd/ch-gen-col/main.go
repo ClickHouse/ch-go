@@ -423,7 +423,7 @@ func run() error {
 	var infer []Variant
 	for _, v := range variants {
 		switch v.Kind {
-		case KindDateTime, KindEnum, KindDecimal:
+		case KindDateTime, KindTime64, KindEnum, KindDecimal:
 			continue
 		default:
 			infer = append(infer, v)
