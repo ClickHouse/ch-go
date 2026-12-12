@@ -52,12 +52,12 @@ func (e *ColEnum) AppendArr(vs []string) {
 }
 
 func (e *ColEnum) parse(t ColumnType) error {
-	if e.rawToStr == nil {
-		e.rawToStr = map[int]string{}
-	}
-	if e.strToRaw == nil {
-		e.strToRaw = map[string]int{}
-	}
+	// Build the mapping in fresh maps and publish it only on success. A ColEnum
+	// is re-inferred for every data block (and every query) it is reused for,
+	// so entries of a previous parse must not count as duplicates, and a failed
+	// parse must not leave partial entries behind.
+	rawToStr := map[int]string{}
+	strToRaw := map[string]int{}
 
 	elements := t.Elem().String()
 	for _, elem := range strings.Split(elements, ",") {
@@ -76,9 +76,18 @@ func (e *ColEnum) parse(t ColumnType) error {
 		left = strings.TrimFunc(left, func(c rune) bool {
 			return c == '\''
 		})
-		e.strToRaw[left] = idx
-		e.rawToStr[idx] = left
+		// All names and all numbers of an enum must be different.
+		if _, ok := strToRaw[left]; ok {
+			return errors.Errorf("duplicate enum name %q", left)
+		}
+		if _, ok := rawToStr[idx]; ok {
+			return errors.Errorf("duplicate enum number %d", idx)
+		}
+		strToRaw[left] = idx
+		rawToStr[idx] = left
 	}
+	e.rawToStr = rawToStr
+	e.strToRaw = strToRaw
 	return nil
 }
 
@@ -86,16 +95,18 @@ func (e *ColEnum) Infer(t ColumnType) error {
 	if !strings.HasPrefix(t.Base().String(), "Enum") {
 		return errors.Errorf("invalid base %q to infer enum", t.Base())
 	}
-	if err := e.parse(t); err != nil {
-		return errors.Wrap(err, "parse type")
-	}
+	// Validate the base before parsing, so that a rejected type does not
+	// replace the mapping of a previous successful Infer.
 	base := t.Base()
 	switch base {
 	case ColumnTypeEnum8, ColumnTypeEnum16:
-		e.base = base
 	default:
 		return errors.Errorf("invalid base %q", base)
 	}
+	if err := e.parse(t); err != nil {
+		return errors.Wrap(err, "parse type")
+	}
+	e.base = base
 	e.t = t
 	return nil
 }
