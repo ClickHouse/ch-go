@@ -191,8 +191,14 @@ func (c ColMap[K, V]) Prepare() error {
 
 // Infer ensures Inferable column propagation.
 func (c *ColMap[K, V]) Infer(t ColumnType) error {
-	keytype, valtype, hascomma := strings.Cut(string(t.Elem()), ",")
-	if !hascomma || strings.ContainsRune(valtype, ',') {
+	// The key or the value type can contain commas of its own, for example
+	// Map(String, DateTime64(3, 'UTC')) or Map(String, Map(String, String)).
+	keytype, valtype, hascomma := cutTypeArg(string(t.Elem()))
+	if !hascomma {
+		return errors.New("invalid map type")
+	}
+	if _, _, more := cutTypeArg(valtype); more {
+		// Map has exactly two type arguments.
 		return errors.New("invalid map type")
 	}
 	if v, ok := c.Keys.(Inferable); ok {
@@ -208,4 +214,43 @@ func (c *ColMap[K, V]) Infer(t ColumnType) error {
 		}
 	}
 	return nil
+}
+
+// cutTypeArg slices s around the first comma that separates type arguments,
+// that is a comma outside of parentheses and outside of quoted names such as
+// enum elements, time zones and tuple element names.
+//
+// It reports whether such a comma was found. If not, before is s and after is
+// empty.
+func cutTypeArg(s string) (before, after string, found bool) {
+	var (
+		depth int
+		quote byte // Opening quote of the current quoted name, or 0.
+	)
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if quote != 0 {
+			switch ch {
+			case '\\':
+				// Escaped character, like \' in an enum element.
+				i++
+			case quote:
+				quote = 0
+			}
+			continue
+		}
+		switch ch {
+		case '\'', '`', '"':
+			quote = ch
+		case '(':
+			depth++
+		case ')':
+			depth--
+		case ',':
+			if depth == 0 {
+				return s[:i], s[i+1:], true
+			}
+		}
+	}
+	return s, "", false
 }
