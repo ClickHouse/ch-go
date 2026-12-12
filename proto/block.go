@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/go-faster/errors"
 )
@@ -78,7 +79,28 @@ func (i Input) Reset() {
 
 // Into returns INSERT INTO table (c0, c..., cn) VALUES query.
 func (i Input) Into(table string) string {
-	return fmt.Sprintf("INSERT INTO %s %s VALUES", strconv.QuoteToASCII(table), i.Columns())
+	return fmt.Sprintf("INSERT INTO %s %s VALUES", appendQuoteIdent(nil, table), i.Columns())
+}
+
+// appendQuoteIdent appends s as a double-quoted ClickHouse identifier.
+//
+// Valid non-ASCII characters are written as is, because the server does not
+// decode \u escapes in quoted identifiers. Everything else is escaped as
+// strconv.QuoteToASCII does.
+func appendQuoteIdent(dst []byte, s string) []byte {
+	dst = append(dst, '"')
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r >= utf8.RuneSelf && !(r == utf8.RuneError && size == 1):
+			dst = append(dst, s[i:i+size]...)
+		default:
+			q := strconv.QuoteToASCII(s[i : i+size])
+			dst = append(dst, q[1:len(q)-1]...)
+		}
+		i += size
+	}
+	return append(dst, '"')
 }
 
 // Columns returns "(foo, bar, baz)" formatted list of Input column names.
@@ -90,8 +112,7 @@ func (i Input) Columns() string {
 
 	b.WriteRune('(')
 	for idx, v := range i {
-		escaped := strconv.AppendQuoteToASCII(buf[:0], v.Name)
-		b.Write(escaped)
+		b.Write(appendQuoteIdent(buf[:0], v.Name))
 		if idx != len(i)-1 {
 			b.WriteRune(',')
 		}

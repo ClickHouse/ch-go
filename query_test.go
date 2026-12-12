@@ -1755,3 +1755,33 @@ func TestQBitWireParity(t *testing.T) {
 		})
 	}
 }
+
+func TestClient_Insert_IntoNonASCIINames(t *testing.T) {
+	ctx := context.Background()
+	conn := Conn(t)
+
+	require.NoError(t, conn.Do(ctx, Query{
+		Body: "CREATE TABLE `café` (id UInt8, `prénom` String, `имя` String) ENGINE = Memory",
+	}))
+
+	var (
+		id   proto.ColUInt8
+		a, b proto.ColStr
+	)
+	id.Append(1)
+	a.Append("x")
+	b.Append("y")
+	input := proto.Input{
+		{Name: "id", Data: &id},
+		{Name: "prénom", Data: &a},
+		{Name: "имя", Data: &b},
+	}
+	require.NoError(t, conn.Do(ctx, Query{Body: input.Into("café"), Input: input}))
+
+	var n proto.ColUInt64
+	require.NoError(t, conn.Do(ctx, Query{
+		Body:   "SELECT count() AS n FROM `café` WHERE `prénom` = 'x' AND `имя` = 'y'",
+		Result: proto.Results{{Name: "n", Data: &n}},
+	}))
+	require.Equal(t, uint64(1), n.Row(0))
+}
