@@ -20,6 +20,14 @@ func (p Precision) Valid() bool {
 	return p <= PrecisionMax
 }
 
+// ticksPerSecond is the number of ticks in one second. DateTime64 converts
+// through seconds and ticks, not nanoseconds: an int64 count of nanoseconds
+// holds only 1677-09-21 to 2262-04-11, and DateTime64 with precision below 9
+// holds times outside that range.
+func (p Precision) ticksPerSecond() int64 {
+	return 1e9 / p.Scale()
+}
+
 func (p Precision) Scale() int64 {
 	d := int64(1)
 	for i := PrecisionNano; i > p; i-- {
@@ -52,11 +60,11 @@ func ToDateTime64(t time.Time, p Precision) DateTime64 {
 	if t.IsZero() {
 		return 0
 	}
-	return DateTime64(t.UnixNano() / p.Scale())
+	return DateTime64(t.Unix()*p.ticksPerSecond() + int64(t.Nanosecond())/p.Scale())
 }
 
 // Time returns DateTime64 as time.Time.
 func (d DateTime64) Time(p Precision) time.Time {
-	nsec := int64(d) * p.Scale()
-	return time.Unix(nsec/1e9, nsec%1e9)
+	ticks := p.ticksPerSecond()
+	return time.Unix(int64(d)/ticks, int64(d)%ticks*p.Scale())
 }
