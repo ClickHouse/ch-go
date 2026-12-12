@@ -99,6 +99,16 @@ func TestArrLowCardinalityStr(t *testing.T) {
 }
 
 func TestColLowCardinalityReuse(t *testing.T) {
+	t.Run("ResetReleasesValues", func(t *testing.T) {
+		col := new(ColStr).LowCardinality()
+
+		col.AppendArr([]string{"foo", "bar"})
+		values := col.Values
+		col.Reset()
+
+		require.Empty(t, col.Values)
+		require.Equal(t, []string{"", ""}, values)
+	})
 	t.Run("ResetBetweenPrepare", func(t *testing.T) {
 		col := new(ColStr).LowCardinality()
 
