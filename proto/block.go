@@ -2,8 +2,8 @@ package proto
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/go-faster/errors"
 )
@@ -78,7 +78,7 @@ func (i Input) Reset() {
 
 // Into returns INSERT INTO table (c0, c..., cn) VALUES query.
 func (i Input) Into(table string) string {
-	return fmt.Sprintf("INSERT INTO %s %s VALUES", strconv.QuoteToASCII(table), i.Columns())
+	return fmt.Sprintf("INSERT INTO %s %s VALUES", appendQuoteIdent(nil, table), i.Columns())
 }
 
 // Columns returns "(foo, bar, baz)" formatted list of Input column names.
@@ -90,7 +90,7 @@ func (i Input) Columns() string {
 
 	b.WriteRune('(')
 	for idx, v := range i {
-		escaped := strconv.AppendQuoteToASCII(buf[:0], v.Name)
+		escaped := appendQuoteIdent(buf[:0], v.Name)
 		b.Write(escaped)
 		if idx != len(i)-1 {
 			b.WriteRune(',')
@@ -99,6 +99,51 @@ func (i Input) Columns() string {
 	b.WriteRune(')')
 
 	return b.String()
+}
+
+// appendQuoteIdent appends s to dst as a double-quoted identifier.
+//
+// The server reads the escapes of a string literal in a quoted identifier
+// (\\, \", \n, \xHH, ...), but not \u or \U, so a non-ASCII character is
+// written as is. A byte that is not valid UTF-8 is written as \xHH, which
+// keeps the exact bytes of the name.
+//
+// See https://clickhouse.com/docs/reference/syntax#identifiers.
+func appendQuoteIdent(dst []byte, s string) []byte {
+	const hex = "0123456789abcdef"
+
+	dst = append(dst, '"')
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == utf8.RuneError && size == 1:
+			dst = append(dst, '\\', 'x', hex[s[i]>>4], hex[s[i]&0xf])
+		case r >= utf8.RuneSelf:
+			dst = append(dst, s[i:i+size]...)
+		case r == '"' || r == '\\':
+			dst = append(dst, '\\', byte(r))
+		case r == '\a':
+			dst = append(dst, '\\', 'a')
+		case r == '\b':
+			dst = append(dst, '\\', 'b')
+		case r == '\f':
+			dst = append(dst, '\\', 'f')
+		case r == '\n':
+			dst = append(dst, '\\', 'n')
+		case r == '\r':
+			dst = append(dst, '\\', 'r')
+		case r == '\t':
+			dst = append(dst, '\\', 't')
+		case r == '\v':
+			dst = append(dst, '\\', 'v')
+		case r < ' ' || r == 0x7f:
+			dst = append(dst, '\\', 'x', hex[r>>4], hex[r&0xf])
+		default:
+			dst = append(dst, byte(r))
+		}
+		i += size
+	}
+	return append(dst, '"')
 }
 
 type InputColumn struct {
