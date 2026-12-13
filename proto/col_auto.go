@@ -100,7 +100,7 @@ func (c *ColAuto) Infer(t ColumnType) error {
 			precision, tz, hasPrecision := cutDateTimePrecision(string(t.Elem()))
 			if hasPrecision && precision > 0 {
 				v := new(ColDateTime64)
-				if err := v.Infer(ColumnTypeDateTime64.Sub(ColumnType(t.Elem()))); err != nil {
+				if err := v.Infer(ColumnTypeDateTime64.Sub(t.Elem())); err != nil {
 					return errors.Wrap(err, "datetime")
 				}
 				c.Data = v
