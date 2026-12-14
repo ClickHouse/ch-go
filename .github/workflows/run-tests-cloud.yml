@@ -14,9 +14,10 @@ name: Tests cloud
 #   CH_GO_CLOUD_PASSWORD  password of the `default` user
 #
 # Optional repository variable:
-#   CH_EXPECT_HYBRID_KEX  1: TestTLSKeyExchange fails unless the TLS handshake
-#                         uses the hybrid post-quantum group X25519MLKEM768.
-#                         Set it only when the service is known to offer it.
+#   CH_EXPECT_HYBRID_KEX  1: the "TLS key exchange" step fails unless the TLS
+#                         handshake uses a hybrid post-quantum key exchange,
+#                         such as X25519MLKEM768. Set it only when the service
+#                         is known to offer it.
 
 # Each job sets the permissions that it needs.
 permissions: {}
@@ -115,16 +116,30 @@ jobs:
           done
 
       - name: Tests
+        id: tests
         env:
           CH_HOST: ${{ env.CH_CLOUD_HOSTNAME }}:9440
           CH_USER: default
           CH_PASSWORD: ${{ secrets.CH_GO_CLOUD_PASSWORD }}
           CH_TLS: "true"
+          GOTOOLCHAIN: "local"
+        run: go test -count=1 -race -timeout 30m ./...
+
+      # Logs the TLS version and the key exchange group of a connection to the
+      # service (the PQ-TLS line), also when the tests fail. -v shows the log
+      # also when the test passes. The other tests run without -v, because
+      # their logs are large and show details of the service.
+      - name: TLS key exchange
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        env:
+          CH_HOST: ${{ env.CH_CLOUD_HOSTNAME }}:9440
+          CH_USER: default
+          CH_PASSWORD: ${{ secrets.CH_GO_CLOUD_PASSWORD }}
+          CH_TLS: "true"
+          CH_EXPECT_TLS13: "1"
           CH_EXPECT_HYBRID_KEX: ${{ vars.CH_EXPECT_HYBRID_KEX }}
           GOTOOLCHAIN: "local"
-        # -v shows the test logs, for example the PQ-TLS line of
-        # TestTLSKeyExchange, also when the tests pass.
-        run: go test -count=1 -race -timeout 30m -v ./...
+        run: go test -count=1 -v -run '^TestTLSKeyExchange$' .
 
   remove-label:
     # Lets a maintainer run the Cloud tests again by adding the label again.
