@@ -12,6 +12,11 @@ name: Tests cloud
 # Required repository secrets:
 #   CH_GO_CLOUD_HOST      service hostname, e.g. abc123.us-east-2.aws.clickhouse.cloud
 #   CH_GO_CLOUD_PASSWORD  password of the `default` user
+#
+# Optional repository variable:
+#   CH_EXPECT_HYBRID_KEX  1: TestTLSKeyExchange fails unless the TLS handshake
+#                         uses the hybrid post-quantum group X25519MLKEM768.
+#                         Set it only when the service is known to offer it.
 
 # Each job sets the permissions that it needs.
 permissions: {}
@@ -115,8 +120,11 @@ jobs:
           CH_USER: default
           CH_PASSWORD: ${{ secrets.CH_GO_CLOUD_PASSWORD }}
           CH_TLS: "true"
+          CH_EXPECT_HYBRID_KEX: ${{ vars.CH_EXPECT_HYBRID_KEX }}
           GOTOOLCHAIN: "local"
-        run: go test -count=1 -race -timeout 30m ./...
+        # -v shows the test logs, for example the PQ-TLS line of
+        # TestTLSKeyExchange, also when the tests pass.
+        run: go test -count=1 -race -timeout 30m -v ./...
 
   remove-label:
     # Lets a maintainer run the Cloud tests again by adding the label again.
