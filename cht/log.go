@@ -75,44 +75,57 @@ func parseLog(s string) LogEntry {
 	}
 }
 
-// logProxy returns io.Writer that can be used as mongo log output.
-//
-// The io.Writer will parse json logs and write them to provided logger.
-// Call context.CancelFunc on mongo exit.
+// logProxy drains ClickHouse logs and forwards complete, bounded lines.
 func logProxy(lg *zap.Logger, f func(info logInfo)) io.Writer {
 	r, w := io.Pipe()
+	emit := func(line []byte) {
+		e := parseLog(string(line))
 
-	s := bufio.NewScanner(r)
+		if ce := lg.Check(e.Level(), e.Message); ce != nil {
+			var fields []zap.Field
+			if e.QueryID != "" {
+				fields = append(fields, zap.String("qid", e.QueryID))
+			}
+			if e.ThreadID != 0 {
+				// Using "pid" to be consistent with ClickHouse log, e.g.:
+				// "Will watch for the process with pid 260134"
+				fields = append(fields, zap.Uint64("pid", e.ThreadID))
+			}
+			if e.Name != "" {
+				fields = append(fields, zap.String("name", e.Name))
+			}
+			ce.Write(fields...)
+		}
+
+		if strings.Contains(e.Message, "Ready for connections") {
+			f(logInfo{Ready: true})
+		}
+		if !strings.Contains(e.Message, "Listening for") {
+			return
+		}
+
+		elems := strings.Split(e.Message, " ")
+		f(logInfo{Addr: elems[len(elems)-1]})
+	}
 
 	go func() {
-		for s.Scan() {
-			e := parseLog(s.Text())
-
-			if ce := lg.Check(e.Level(), e.Message); ce != nil {
-				var fields []zap.Field
-				if e.QueryID != "" {
-					fields = append(fields, zap.String("qid", e.QueryID))
-				}
-				if e.ThreadID != 0 {
-					// Using "pid" to be consistent with ClickHouse log, e.g.:
-					// "Will watch for the process with pid 260134"
-					fields = append(fields, zap.Uint64("pid", e.ThreadID))
-				}
-				if e.Name != "" {
-					fields = append(fields, zap.String("name", e.Name))
-				}
-				ce.Write(fields...)
-			}
-
-			if strings.Contains(e.Message, "Ready for connections") {
-				f(logInfo{Ready: true})
-			}
-			if !strings.Contains(e.Message, "Listening for") {
+		defer func() { _ = r.Close() }()
+		reader := bufio.NewReaderSize(r, bufio.MaxScanTokenSize)
+		dropping := false
+		for {
+			line, err := reader.ReadSlice('\n')
+			if err == bufio.ErrBufferFull {
+				// Drain the rest of an oversized line without keeping it.
+				dropping = true
 				continue
 			}
-
-			elems := strings.Split(e.Message, " ")
-			f(logInfo{Addr: elems[len(elems)-1]})
+			if !dropping && len(line) != 0 {
+				emit(line)
+			}
+			if err != nil {
+				return
+			}
+			dropping = false
 		}
 	}()
 
