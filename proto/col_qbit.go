@@ -268,6 +268,16 @@ func (c *ColQBit) Infer(t ColumnType) error {
 		return err
 	}
 
+	// Input inference also runs after callers have appended rows. Preserve
+	// those rows when the inferred layout matches, and do not reinterpret
+	// an existing payload using a different element type or dimension.
+	if c.rows != 0 {
+		if c.elementType != elementType || c.dimension != dimension {
+			return errors.Errorf("cannot infer %s for non-empty %s column", t, c.Type())
+		}
+		return nil
+	}
+
 	c.elementType = elementType
 	c.dimension = dimension
 	c.bitWidth = bitWidth
