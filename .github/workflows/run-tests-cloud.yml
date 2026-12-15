@@ -130,10 +130,14 @@ jobs:
       # -v shows the log also when the test passes. The other tests run without
       # -v, because their logs are large and show details of the service. The
       # step also fails when the test did not pass, or when its log does not
-      # have exactly one PQ-TLS line, with TLS 1.3 and a hybrid group (a
-      # renamed or skipped test, or a -run pattern that matches nothing).
+      # have exactly one PQ-TLS record, with TLS 1.3 and a hybrid group (a
+      # renamed or skipped test, or a -run pattern that matches nothing). It
+      # counts each "PQ-TLS protocol=" in the log, also two on one line, and
+      # checks each field of the record in its place. shell: bash adds
+      # pipefail, so a failed go test fails the step also after a PASS line.
       - name: TLS key exchange
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        shell: bash
         env:
           CH_HOST: ${{ env.CH_CLOUD_HOSTNAME }}:9440
           CH_USER: default
@@ -143,16 +147,16 @@ jobs:
           GOTOOLCHAIN: "local"
         run: |
           log="$RUNNER_TEMP/tls-key-exchange.log"
-          go test -count=1 -v -run '^TestTLSKeyExchange$' . | tee "$log"
-          if ! grep -q -- '--- PASS: TestTLSKeyExchange (' "$log"; then
+          go test -count=1 -v -run '^TestTLSKeyExchange$' . 2>&1 | tee "$log"
+          if ! grep -aq -- '--- PASS: TestTLSKeyExchange (' "$log"; then
             echo "::error::TestTLSKeyExchange did not pass."
             exit 1
           fi
-          lines=$(grep -o -- 'PQ-TLS protocol=.*' "$log" || true)
-          hybrid=' tls=TLSv1\.3 group=(X25519MLKEM768|SecP256r1MLKEM768|SecP384r1MLKEM1024) hybrid_support=yes '
-          if [ "$(printf '%s\n' "$lines" | grep -c -- 'PQ-TLS')" -ne 1 ] ||
-            ! printf '%s\n' "$lines" | grep -Eq -- "$hybrid"; then
-            echo "::error::TestTLSKeyExchange did not log one PQ-TLS line with TLS 1.3 and a hybrid key exchange."
+          count=$(grep -ao -- 'PQ-TLS protocol=' "$log" | wc -l || true)
+          record=$(grep -ao -- 'PQ-TLS protocol=.*' "$log" || true)
+          hybrid='PQ-TLS protocol=native tls=TLSv1\.3 group=(X25519MLKEM768|SecP256r1MLKEM768|SecP384r1MLKEM1024) hybrid_support=yes stack=Go [^ ]+ crypto/tls cloud=[^ ]+ strict=1'
+          if [ "$count" -ne 1 ] || ! printf '%s\n' "$record" | grep -Eqx -- "$hybrid"; then
+            echo "::error::TestTLSKeyExchange did not log one PQ-TLS record with TLS 1.3 and a hybrid key exchange."
             exit 1
           fi
 
