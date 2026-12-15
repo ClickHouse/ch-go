@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"regexp"
@@ -41,8 +42,8 @@ var hybridKeyExchanges = []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768
 // defaultModeAccepts reports whether a TLS 1.3 handshake passes when strict
 // mode is off. defaultKeyShares are the groups of the key shares that a plain
 // crypto/tls client with the same configuration sends: X25519MLKEM768 and one
-// classical share, which a Go release can change (Go 1.26.11 sends X25519, Go
-// 1.26.12 sends P-384). The handshake passes with a hybrid group, with the
+// classical share, which a Go release can change (Go 1.26.11 and Go 1.27.4
+// send X25519, Go 1.26.12 and Go 1.27.5 send P-384). The handshake passes with a hybrid group, with the
 // group of a default key share, and with another group only after a
 // HelloRetryRequest: a server usually sends it to ask for a group of the
 // client's list that has no key share (it can also send it with a cookie
@@ -108,17 +109,6 @@ func TestTLSKeyExchange(t *testing.T) {
 	if strict {
 		strictFlag = 1
 	}
-	// The key shares of a plain crypto/tls client with the same configuration,
-	// from a local listener.
-	defaultHellos := recordClientHellos(t, func(ctx context.Context, addr string) {
-		conn, err := (&tls.Dialer{Config: r.TLS.Clone()}).DialContext(ctx, "tcp", addr)
-		if err == nil {
-			_ = conn.Close()
-		}
-	})
-	require.Len(t, defaultHellos, 1)
-	defaultKeyShares := defaultHellos[0].KeyShares
-	require.NotEmpty(t, defaultKeyShares)
 
 	// VerifyConnection only records the state of each handshake. It does not
 	// change the key exchange settings of the connection. In TLS 1.3, the key
@@ -193,6 +183,17 @@ func TestTLSKeyExchange(t *testing.T) {
 		"TLS version is %s, want TLSv1.3", tlsVersionName(state.Version))
 	require.NotZero(t, state.CurveID, "the TLS 1.3 handshake has no key exchange group")
 	group := keyExchangeGroupName(state.CurveID)
+	// The key shares of a plain crypto/tls client with the same configuration,
+	// from a local listener.
+	defaultHellos := recordClientHellos(t, func(ctx context.Context, addr string) {
+		c, err := (&tls.Dialer{Config: r.TLS.Clone()}).DialContext(ctx, "tcp", addr)
+		if err == nil {
+			_ = c.Close()
+		}
+	})
+	require.Len(t, defaultHellos, 1)
+	defaultKeyShares := defaultHellos[0].KeyShares
+	require.NotEmpty(t, defaultKeyShares)
 	switch {
 	case strict && !slices.Contains(hybridKeyExchanges, state.CurveID):
 		t.Fatalf("key exchange group is %s, want a hybrid post-quantum group such as X25519MLKEM768 (%s=1)",
@@ -396,6 +397,26 @@ func (r *helloReader) next(n int) []byte {
 	v := r.b[:n]
 	r.b = r.b[n:]
 	return v
+}
+
+// plainClientHello returns the first TLS record that a plain crypto/tls
+// client with config sends: its ClientHello.
+func plainClientHello(t *testing.T, config *tls.Config) []byte {
+	t.Helper()
+	client, server := net.Pipe()
+	defer func() { _ = server.Close() }()
+	go func() {
+		defer func() { _ = client.Close() }()
+		_ = tls.Client(client, config).Handshake()
+	}()
+	require.NoError(t, server.SetDeadline(time.Now().Add(10*time.Second)))
+	header := make([]byte, 5)
+	_, err := io.ReadFull(server, header)
+	require.NoError(t, err)
+	body := make([]byte, binary.BigEndian.Uint16(header[3:5]))
+	_, err = io.ReadFull(server, body)
+	require.NoError(t, err)
+	return append(header, body...)
 }
 
 // vector reads a field with a length prefix of lenBytes bytes.
@@ -620,7 +641,8 @@ func TestTLSKeyExchangeLogFields(t *testing.T) {
 		}
 	})
 	t.Run("defaultModeAccepts", func(t *testing.T) {
-		// The key shares of Go 1.26.12, and of Go 1.26.11 and Go 1.27.4.
+		// The key shares of Go 1.26.12 and Go 1.27.5, and of Go 1.26.11 and Go
+		// 1.27.4.
 		for _, shares := range [][]tls.CurveID{
 			{tls.X25519MLKEM768, tls.CurveP384},
 			{tls.X25519MLKEM768, tls.X25519},
@@ -641,11 +663,55 @@ func TestTLSKeyExchangeLogFields(t *testing.T) {
 		}
 	})
 	t.Run("keyShareGroups", func(t *testing.T) {
+		hybrid := hybridSupport(godebugSettings()) == "yes"
+		// Lists whose key shares are the same in each Go release: a list with
+		// one group, and a list with X25519MLKEM768 and X25519, for which
+		// crypto/tls sends both shares.
+		for _, curves := range [][]tls.CurveID{
+			{tls.CurveP256},
+			{tls.X25519MLKEM768, tls.X25519},
+		} {
+			if !hybrid && slices.Contains(curves, tls.X25519MLKEM768) {
+				continue
+			}
+			hello := plainClientHello(t, &tls.Config{ServerName: "localhost", CurvePreferences: curves})
+			groups, err := keyShareGroups(hello)
+			require.NoError(t, err)
+			require.Equal(t, curves, groups)
+			// The same ClientHello in records of 100 bytes.
+			msg := hello[5:]
+			var split []byte
+			for len(msg) > 0 {
+				n := min(100, len(msg))
+				split = append(split, 22, 3, 1, byte(n>>8), byte(n))
+				split = append(split, msg[:n]...)
+				msg = msg[n:]
+			}
+			groups, err = keyShareGroups(split)
+			require.NoError(t, err)
+			require.Equal(t, curves, groups)
+			// The ClientHello cut in half, in a record that holds it.
+			half := hello[5 : 5+(len(hello)-5)/2]
+			_, err = keyShareGroups(append([]byte{22, 3, 1, byte(len(half) >> 8), byte(len(half))}, half...))
+			require.Error(t, err)
+		}
+		if hybrid {
+			// recordClientHellos gives the key shares, not the offered groups.
+			hellos := recordClientHellos(t, func(ctx context.Context, addr string) {
+				config := &tls.Config{ServerName: "localhost", CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256}}
+				c, err := (&tls.Dialer{Config: config}).DialContext(ctx, "tcp", addr)
+				if err == nil {
+					_ = c.Close()
+				}
+			})
+			require.Len(t, hellos, 1)
+			require.Equal(t, []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256}, hellos[0].SupportedCurves)
+			require.Equal(t, []tls.CurveID{tls.X25519MLKEM768, tls.X25519}, hellos[0].KeyShares)
+		}
 		for _, data := range [][]byte{
 			nil,
-			{22, 3, 1, 0, 9},          // a record that the data does not hold
-			{22, 3, 1, 0, 1, 2},       // not a ClientHello
-			{22, 3, 1, 0, 4, 1, 0, 0}, // a ClientHello that is cut
+			{22, 3, 1, 0, 9},    // a record that the data does not hold
+			{22, 3, 1, 0, 1, 2}, // not a ClientHello
 		} {
 			_, err := keyShareGroups(data)
 			require.Error(t, err, "%v", data)
