@@ -396,6 +396,9 @@ func TestTLSOfferedGroups(t *testing.T) {
 			ClientSessionCache: tls.NewLRUClientSessionCache(4),
 			Renegotiation:      tls.RenegotiateOnceAsClient,
 		}},
+		// A server name that is not the host of the address, as for a dial
+		// to another name of the server.
+		{"OtherServerName", "", &tls.Config{ServerName: "service.example"}},
 		// With no server name, the dialer takes it from the address.
 		{"ZeroConfig", "", &tls.Config{}},
 		{"ZeroConfigCloudHost", cloudHostExample, &tls.Config{}},
@@ -1301,20 +1304,31 @@ func dialLocal(t *testing.T, ctx context.Context, opt Options, addr, host string
 	if host != "" {
 		opt.Address = loopbackAddress(addr, host)
 	}
-	var dialerFields map[string]any
+	var (
+		dialer       *net.Dialer
+		dialerFields map[string]any
+	)
 	if userDialer {
-		// A timeout of its own, so that a client that writes DialTimeout
-		// into the dialer of the user changes a field.
-		dialer := &net.Dialer{Timeout: opt.DialTimeout + 100*time.Millisecond, Resolver: loopbackResolver()}
+		// The dialer of the user has the timeout of the caller, and
+		// DialTimeout is longer: a client that writes DialTimeout into the
+		// dialer changes a field, and a client that dials with DialTimeout in
+		// place of the dialer of the user takes too long on a stalled
+		// handshake.
+		dialer = &net.Dialer{Timeout: opt.DialTimeout, Resolver: loopbackResolver()}
 		dialerFields = exportedFields(dialer)
 		opt.Dialer = dialer
+		opt.DialTimeout = 4*opt.DialTimeout + 2*time.Second
 	}
+	start := time.Now()
 	withLoopbackResolver(host != "" && !userDialer, func() {
 		if client, err := Dial(ctx, opt); err == nil {
 			_ = client.Close()
 		}
 	})
 	if userDialer {
+		if elapsed := time.Since(start); elapsed > dialer.Timeout+1500*time.Millisecond {
+			t.Errorf("Dial took %v with a *net.Dialer of the user with the timeout %v", elapsed.Round(time.Millisecond), dialer.Timeout)
+		}
 		requireSameFields(t, dialerFields, opt.Dialer, "the *net.Dialer of the user", "after Dial")
 	}
 }
