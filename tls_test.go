@@ -827,10 +827,10 @@ func TestTLSSelectedGroups(t *testing.T) {
 							{rejectConnection, errVerifyConnection, []int32{1, 1}},
 						} {
 							reject.Store(rc.callback)
-							peerCalls, connectionCalls := verifyPeer.Load(), verifyConnection.Load()
+							rejectPeerCalls, rejectConnectionCalls := verifyPeer.Load(), verifyConnection.Load()
 							rejectLn, rejectErr := dialTLSServer(t, cert, tt.group, tt.version, dial)
 							reject.Store(rejectNone)
-							require.Equal(t, rc.calls, []int32{verifyPeer.Load() - peerCalls, verifyConnection.Load() - connectionCalls},
+							require.Equal(t, rc.calls, []int32{verifyPeer.Load() - rejectPeerCalls, verifyConnection.Load() - rejectConnectionCalls},
 								"calls of VerifyPeerCertificate and VerifyConnection in the dial with a %s callback that rejects the server", rc.callback)
 							listeners = append(listeners, dialListener{"the selection " + tt.name + " with a " + string(rc.callback) + " callback that rejects the server", rejectLn})
 							require.ErrorIs(t, rejectErr, rc.want, "Dial with %s and %s and a %s callback that rejects the server",
@@ -915,7 +915,7 @@ type verifyArgs struct {
 // plainTLSHandshake makes a TLS handshake of a plain crypto/tls client with
 // config with a local TLS server with cert that selects group and version.
 // With a host name, the client dials that name, as plainDial does.
-func plainTLSHandshake(t *testing.T, cert tls.Certificate, group tls.CurveID, version uint16, config *tls.Config, host string) {
+func plainTLSHandshake(t *testing.T, cert tls.Certificate, group tls.CurveID, tlsVersion uint16, config *tls.Config, host string) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -930,8 +930,8 @@ func plainTLSHandshake(t *testing.T, cert tls.Certificate, group tls.CurveID, ve
 		_ = tls.Server(conn, &tls.Config{
 			Certificates:     []tls.Certificate{cert},
 			CurvePreferences: []tls.CurveID{group},
-			MinVersion:       version,
-			MaxVersion:       version,
+			MinVersion:       tlsVersion,
+			MaxVersion:       tlsVersion,
 		}).Handshake()
 	}()
 	addr := ln.Addr().String()
@@ -944,7 +944,7 @@ func plainTLSHandshake(t *testing.T, cert tls.Certificate, group tls.CurveID, ve
 	withLoopbackResolver(host != "", func() {
 		conn, err = (&tls.Dialer{Config: config.Clone()}).DialContext(ctx, "tcp", addr)
 	})
-	require.NoError(t, err, "handshake of a plain crypto/tls client with %s and %s", group, tlsVersionName(version))
+	require.NoError(t, err, "handshake of a plain crypto/tls client with %s and %s", group, tlsVersionName(tlsVersion))
 	_ = conn.Close()
 }
 
@@ -985,7 +985,7 @@ func requireDialSendsNothing(t *testing.T, dial func(ctx context.Context, addr s
 // handshake (serveNativePing). The server takes one connection. It closes the
 // client and returns the error of the dial and the listener, which the caller
 // closes: a second connection waits in the queue of the listener.
-func dialTLSServer(t *testing.T, cert tls.Certificate, group tls.CurveID, version uint16, dial func(ctx context.Context, addr string) (*Client, error)) (net.Listener, error) {
+func dialTLSServer(t *testing.T, cert tls.Certificate, group tls.CurveID, tlsVersion uint16, dial func(ctx context.Context, addr string) (*Client, error)) (net.Listener, error) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -999,8 +999,8 @@ func dialTLSServer(t *testing.T, cert tls.Certificate, group tls.CurveID, versio
 		server := tls.Server(conn, &tls.Config{
 			Certificates:     []tls.Certificate{cert},
 			CurvePreferences: []tls.CurveID{group},
-			MinVersion:       version,
-			MaxVersion:       version,
+			MinVersion:       tlsVersion,
+			MaxVersion:       tlsVersion,
 		})
 		if server.Handshake() == nil {
 			_ = serveNativePing(server)
