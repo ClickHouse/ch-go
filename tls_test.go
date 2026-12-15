@@ -476,8 +476,22 @@ func TestTLSOfferedGroups(t *testing.T) {
 		require.False(t, reflect.DeepEqual(before, after), "the change of GODEBUG changes no ClientHello of a plain crypto/tls client")
 		requireSameClientHellos(t, after, recordClientHellos(t, localDial(t, config, "", 10*time.Second, false)),
 			"ClientHellos of Dial after the change of GODEBUG")
-		// Dial and Close keep the GODEBUG value of the user.
-		requireGODEBUG(t, changed, true, "after the dial with the changed GODEBUG")
+		requireGODEBUG(t, changed, true, "after Dial with the changed GODEBUG")
+		// A dial that completes the TLS and the native handshake, and Close
+		// (dialTLSServer), keep the GODEBUG value of the user: a client that
+		// sets GODEBUG back to its value at the start of the process, for
+		// example at Close, fails.
+		if after[0].NoClientHello || !slices.Contains(after[0].SupportedVersions, tls.VersionTLS13) {
+			t.Logf("skip the dial with a handshake: crypto/tls offers no TLS 1.3 group")
+			return
+		}
+		cert, roots := localTLSCertificate(t, "localhost")
+		ln, err := dialTLSServer(t, cert, after[0].SupportedCurves[0], tls.VersionTLS13, func(ctx context.Context, addr string) (*Client, error) {
+			return Dial(ctx, Options{Address: addr, TLS: &tls.Config{ServerName: "localhost", RootCAs: roots}})
+		})
+		require.NoError(t, ln.Close())
+		require.NoError(t, err, "Dial with %s", after[0].SupportedCurves[0])
+		requireGODEBUG(t, changed, true, "after a dial and Close with the changed GODEBUG")
 	})
 	// The test runs again in new processes of the test binary, each with a
 	// GODEBUG variable at its start: no variable, an empty one, and settings of
@@ -661,6 +675,7 @@ func TestTLSSelectedGroups(t *testing.T) {
 			if userDialer != nil {
 				dialerFields = exportedFields(userDialer)
 			}
+			var targetClients []*Client
 			// Each dial must call the verify callbacks of the configuration once:
 			// a client that drops them, for example in a copy of the
 			// configuration, fails. With reject set to a callback, that callback
@@ -823,6 +838,7 @@ func TestTLSSelectedGroups(t *testing.T) {
 						var pingErr error
 						if dialErr == nil {
 							clients = append(clients, client)
+							targetClients = append(targetClients, client)
 							pingErr = client.Ping(ctx)
 						} else {
 							// A dial that fails before it connects: the server gets no
@@ -939,6 +955,16 @@ func TestTLSSelectedGroups(t *testing.T) {
 			requireSameClientHellos(t, plain,
 				recordClientHellos(t, localDial(t, target.config, target.host, 10*time.Second, target.userDialer)),
 				"ClientHellos of Dial after the dials")
+			requireStartGODEBUG(t, target.config, target.host, plain)
+			// Close keeps them too.
+			for _, client := range targetClients {
+				require.NoError(t, client.Close())
+			}
+			requireSameTLSConfig(t, fields, target.config, "after Close")
+			if userDialer != nil {
+				requireSameFields(t, dialerFields, userDialer, "the *net.Dialer of the user", "after Close")
+			}
+			requireGODEBUG(t, startEnv, startSet, "after Close")
 			requireStartGODEBUG(t, target.config, target.host, plain)
 		})
 	}
