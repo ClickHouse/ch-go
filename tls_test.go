@@ -44,6 +44,9 @@ const (
 	// envOfferedGroupsChild marks the new process of the test binary that
 	// TestTLSOfferedGroups/UserGODEBUG starts.
 	envOfferedGroupsChild = "CH_GO_TEST_OFFERED_GROUPS_CHILD"
+	// envSelectedGroupsChild marks the new process of the test binary that
+	// TestTLSSelectedGroups/UserGODEBUG starts.
+	envSelectedGroupsChild = "CH_GO_TEST_SELECTED_GROUPS_CHILD"
 	// envStartGODEBUG gives that process its GODEBUG value at the start, for a
 	// system with no /proc/self/environ.
 	envStartGODEBUG = "CH_GO_TEST_START_GODEBUG"
@@ -641,10 +644,12 @@ func TestTLSSelectedGroups(t *testing.T) {
 	})
 	for _, target := range targets {
 		// The dials of a target with a dialer of the user get one *net.Dialer,
-		// which must keep its fields.
+		// which must keep its fields. It has no timeout (the context of each
+		// dial has one), so that a client that sets a timeout, also only when
+		// there is none, changes a field.
 		var userDialer *net.Dialer
 		if target.userDialer {
-			userDialer = &net.Dialer{Timeout: 11 * time.Second, Resolver: loopbackResolver()}
+			userDialer = &net.Dialer{Resolver: loopbackResolver()}
 		}
 		dial := func(ctx context.Context, addr string) (*Client, error) {
 			opt := Options{Address: addr, TLS: target.config, DialTimeout: 10 * time.Second}
@@ -747,7 +752,7 @@ func TestTLSSelectedGroups(t *testing.T) {
 				// fails), fail, and send no byte: a client that goes on without
 				// TLS on the same connection fails too.
 				requireSameClientHellos(t, plain,
-					recordClientHellos(t, localDial(t, target.config, target.host, 10*time.Second, target.userDialer)),
+					recordClientHellosWindow(t, stopWithAlert, lateConnectionWindow, localDial(t, target.config, target.host, 10*time.Second, target.userDialer)),
 					"ClientHellos of Dial with a configuration that crypto/tls sends no ClientHello for")
 				requireDialSendsNothing(t, dial)
 				skipped.Add(1)
@@ -969,6 +974,34 @@ func TestTLSSelectedGroups(t *testing.T) {
 			requireStartGODEBUG(t, target.config, target.host, plain)
 		})
 	}
+	// The skip of a configuration that crypto/tls sends no ClientHello for
+	// runs only with GODEBUG settings that a process gets at its start. The
+	// test runs again in a new process of the test binary with tlskex=no256ecc
+	// and tlsmlkem=0, which allow no group of the user lists of the targets
+	// with Go 1.26.12, and keep groups for the other targets.
+	t.Run("UserGODEBUG", func(t *testing.T) {
+		if os.Getenv(envSelectedGroupsChild) != "" {
+			t.Skip("in the new process")
+		}
+		godebug := "tlskex=no256ecc,tlsmlkem=0"
+		if fips := godebugValue(os.Getenv("GODEBUG"), "fips140"); fips != "" {
+			godebug = "fips140=" + fips + "," + godebug
+		}
+		env := slices.DeleteFunc(os.Environ(), func(entry string) bool {
+			for _, name := range []string{"GODEBUG", envStartGODEBUG, envOfferedGroupsChild, envIgnoreProcEnviron, envSelectedGroupsChild} {
+				if strings.HasPrefix(entry, name+"=") {
+					return true
+				}
+			}
+			return false
+		})
+		cmd := exec.Command(os.Args[0], "-test.run=^TestTLSSelectedGroups$", "-test.count=1", "-test.v")
+		cmd.Env = append(env, "GODEBUG="+godebug, envSelectedGroupsChild+"=1")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "GODEBUG %q:\n%s", godebug, out)
+		require.Contains(t, string(out), "--- PASS: TestTLSSelectedGroups (", "GODEBUG %q", godebug)
+		t.Logf("GODEBUG %q: %d targets skipped", godebug, strings.Count(string(out), "crypto/tls sends no ClientHello for ["))
+	})
 }
 
 // verifyCallback names the verify callback of the TLS configuration that
@@ -1235,6 +1268,14 @@ func dialLocal(t *testing.T, ctx context.Context, opt Options, addr, host string
 	if userDialer {
 		requireSameFields(t, dialerFields, opt.Dialer, "the *net.Dialer of the user", "after Dial")
 	}
+}
+
+// ipv4Loopback returns 127.0.0.1 with the port of addr.
+func ipv4Loopback(t *testing.T, addr string) string {
+	t.Helper()
+	_, port, err := net.SplitHostPort(addr)
+	require.NoError(t, err)
+	return net.JoinHostPort("127.0.0.1", port)
 }
 
 // loopbackAddress returns host with the port of addr.
@@ -2313,6 +2354,8 @@ func TestTLSKeyExchangeLogFields(t *testing.T) {
 		three.KeyShares = append(slices.Clone(three.KeyShares), unknownGroup)
 		edited := withGroup(t, hello, unknownGroup, make([]byte, 32))
 		dialer := &net.Dialer{Resolver: loopbackResolver()}
+		// The connections go to 127.0.0.1, not to localhost: a system that
+		// tries ::1 first would delay them.
 		// exchange sends the parts with a pause between them, and returns what
 		// the listener sends until it closes the connection.
 		exchange := func(ctx context.Context, addr string, parts ...[]byte) ([]byte, error) {
@@ -2337,6 +2380,7 @@ func TestTLSKeyExchangeLogFields(t *testing.T) {
 		var clients sync.WaitGroup
 		defer clients.Wait()
 		hellos := recordClientHellosWindow(t, stopWithAlert, lateConnectionWindow, func(ctx context.Context, addr string) {
+			addr = ipv4Loopback(t, addr)
 			_, err := exchange(ctx, addr, edited[:len(edited)/2], edited[len(edited)/2:])
 			require.NoError(t, err)
 			_, err = exchange(ctx, addr, []byte("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"))
@@ -2378,6 +2422,7 @@ func TestTLSKeyExchangeLogFields(t *testing.T) {
 				rErr error
 			)
 			hellos := recordClientHellosWindow(t, stop, 0, func(ctx context.Context, addr string) {
+				addr = ipv4Loopback(t, addr)
 				if stop == stopWithStall {
 					// The listener sends nothing; the client closes the connection.
 					ctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
