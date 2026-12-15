@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -420,8 +421,9 @@ func TestTLSOfferedGroups(t *testing.T) {
 					timeout = 500 * time.Millisecond
 				}
 				// The listener also waits for a connection that Dial starts later,
-				// in the background: with each stop for the default case and the
-				// Cloud host name, and with one stop for the other cases.
+				// in the background: with each stop for the cases Default and
+				// CloudHost (the default dialer and groups), and with one stop for
+				// the other cases, also their twins with a dialer of the user.
 				var window time.Duration
 				if os.Getenv(envOfferedGroupsChild) == "" && (stop == stopWithAlert || tt.name == "Default" || tt.name == "CloudHost") {
 					window = lateConnectionWindow
@@ -550,21 +552,25 @@ func TestTLSOfferedGroups(t *testing.T) {
 // each key exchange group and TLS version that a server can select from the
 // offer of crypto/tls, with its defaults and with a group list of the user:
 // each group of the offer with TLS 1.3 (a group with no key share after a
-// HelloRetryRequest), and each classical group of the offer with TLS 1.2. A local TLS server completes the handshake with one
-// group and answers the native handshake and a ping as a ClickHouse server
-// does (serveNativePing): Dial and Ping must then pass. TestTLSOfferedGroups
-// stops each handshake after the ClientHello, so it cannot show a client that
-// drops a connection after the handshake. The dials go to localhost, and to a
-// ClickHouse Cloud host name with the TLS configuration of the remote server
-// of TestTLSKeyExchange, with the default dialer and with a dialer of the
-// user. The dials of each target get one TLS configuration, as the
-// connections of chpool do, and the clients stay open until the end of the
-// test. After the dials, the configuration must have the fields that it had
-// before, Dial must still send the ClientHello of a plain crypto/tls client
-// from before the dials, GODEBUG must be unchanged, and a server with a
-// certificate that the configuration does not trust must fail the dial: Dial
-// could change the configuration or GODEBUG after a handshake, for example to
-// the group that the server selected. The test needs no ClickHouse server.
+// HelloRetryRequest), and each classical group of the offer with TLS 1.2. A
+// local TLS server completes the handshake with one group and answers the
+// native handshake and a ping as a ClickHouse server does (serveNativePing):
+// Dial and Ping must then pass. TestTLSOfferedGroups stops each handshake
+// after the ClientHello, so it cannot show a client that drops a connection
+// after the handshake. The dials go to localhost, and to a ClickHouse Cloud
+// host name with the TLS configuration of the remote server of
+// TestTLSKeyExchange, with the default dialer and with a dialer of the user.
+// The dials of each target get one TLS configuration, as the connections of
+// chpool do, and the clients stay open until the end of the test. After the
+// dials, the configuration must have the fields that it had before, Dial must
+// still send the ClientHello of a plain crypto/tls client from before the
+// dials, GODEBUG must be unchanged, and a server with a certificate that the
+// configuration does not trust must fail the dial: Dial could change the
+// configuration or GODEBUG after a handshake, for example to the group that
+// the server selected. Each dial must call the verify callbacks of the
+// configuration once, and the first and the last selection of each target
+// wait for a connection that starts later. The test needs no ClickHouse
+// server.
 func TestTLSSelectedGroups(t *testing.T) {
 	cert, roots := localTLSCertificate(t, "localhost", cloudHostExample)
 	untrusted, _ := localTLSCertificate(t, "localhost", cloudHostExample)
@@ -578,8 +584,8 @@ func TestTLSSelectedGroups(t *testing.T) {
 		{"Localhost", "", &tls.Config{ServerName: "localhost", RootCAs: roots}, false},
 		{"CloudHost", cloudHostExample, &tls.Config{ServerName: cloudHostExample, MinVersion: tls.VersionTLS12, RootCAs: roots}, false},
 		{"CloudHostUserDialer", cloudHostExample, &tls.Config{ServerName: cloudHostExample, MinVersion: tls.VersionTLS12, RootCAs: roots}, true},
-		// A list of the user, not in the order of crypto/tls: a client that
-		// keeps only the group of a handshake fails the next selection.
+		// A list of the user: a client that keeps only the group of a
+		// handshake fails the next selection.
 		{"UserList", "", &tls.Config{ServerName: "localhost", RootCAs: roots, CurvePreferences: []tls.CurveID{tls.CurveP256, tls.X25519MLKEM768, tls.X25519}}, false},
 		{"CloudHostUserListUserDialer", cloudHostExample, &tls.Config{ServerName: cloudHostExample, MinVersion: tls.VersionTLS12, RootCAs: roots, CurvePreferences: []tls.CurveID{tls.CurveP256, tls.X25519MLKEM768, tls.X25519}}, true},
 	}
@@ -608,6 +614,18 @@ func TestTLSSelectedGroups(t *testing.T) {
 			return client, err
 		}
 		t.Run(target.name, func(t *testing.T) {
+			// Each dial must call the verify callbacks of the configuration once:
+			// a client that drops them, for example in a copy of the
+			// configuration, fails.
+			var verifyPeer, verifyConnection atomic.Int32
+			target.config.VerifyPeerCertificate = func([][]byte, [][]*x509.Certificate) error {
+				verifyPeer.Add(1)
+				return nil
+			}
+			target.config.VerifyConnection = func(tls.ConnectionState) error {
+				verifyConnection.Add(1)
+				return nil
+			}
 			fields := tlsConfigFields(target.config)
 			// The groups and TLS versions come from what a plain crypto/tls
 			// client offers with the configuration: GODEBUG settings, such as
@@ -666,6 +684,7 @@ func TestTLSSelectedGroups(t *testing.T) {
 					}()
 					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 					defer cancel()
+					peerCalls, connectionCalls := verifyPeer.Load(), verifyConnection.Load()
 					client, dialErr := dial(ctx, ln.Addr().String())
 					var pingErr error
 					if dialErr == nil {
@@ -687,14 +706,18 @@ func TestTLSSelectedGroups(t *testing.T) {
 					require.NoError(t, r.err, "server")
 					require.Equal(t, tt.group, r.state.CurveID, "key exchange group")
 					require.Equal(t, tt.version, r.state.Version, "TLS version")
-					if i == 0 {
-						// The first selection of each target also waits for a
-						// connection that the client starts later, in the background.
-						// The default resolver gives 127.0.0.1 for each host name
-						// meanwhile, as in the dial.
+					require.Equal(t, []int32{1, 1}, []int32{verifyPeer.Load() - peerCalls, verifyConnection.Load() - connectionCalls},
+						"calls of VerifyPeerCertificate and VerifyConnection of the TLS configuration in the dial")
+					if i == 0 || i == len(selections)-1 {
+						// The first selection (a hybrid group) and the last one (a
+						// classical group, with TLS 1.2 where crypto/tls offers it)
+						// of each target also wait for a connection that the client
+						// starts later, in the background. The default resolver
+						// gives 127.0.0.1 for each host name meanwhile, also for a
+						// client that does not use the dialer of the user.
 						require.NoError(t, ln.(*net.TCPListener).SetDeadline(time.Now().Add(lateConnectionWindow)))
 						var second net.Conn
-						withLoopbackResolver(target.host != "" && !target.userDialer, func() {
+						withLoopbackResolver(target.host != "", func() {
 							second, _ = ln.Accept()
 						})
 						if second != nil {
@@ -785,7 +808,8 @@ func serveNativePing(conn net.Conn) error {
 // and a pool of trusted certificates with it.
 func localTLSCertificate(t *testing.T, names ...string) (tls.Certificate, *x509.CertPool) {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	// P-384: the GODEBUG setting tlsauth=no256ecc refuses a P-256 certificate.
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	require.NoError(t, err)
 	template := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
