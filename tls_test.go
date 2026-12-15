@@ -49,6 +49,9 @@ const (
 	// envIgnoreProcEnviron makes that process take the value of
 	// envStartGODEBUG also where /proc/self/environ is there.
 	envIgnoreProcEnviron = "CH_GO_TEST_IGNORE_PROC_ENVIRON"
+	// lateConnectionWindow is how long the TLS tests wait after the dial for
+	// a connection that the client starts later, in the background.
+	lateConnectionWindow = 300 * time.Millisecond
 )
 
 // hybridKeyExchanges are the hybrid post-quantum key exchanges of crypto/tls.
@@ -172,8 +175,9 @@ func TestTLSKeyExchange(t *testing.T) {
 	// client with the TLS configuration of the remote server, from a local
 	// listener, must agree with goHybridSupport, and Dial must send the same
 	// ClientHello with the same options and the host name of the remote
-	// server, because Dial could change the offer only for some server names,
-	// addresses or options. The local listener stops each handshake before the
+	// server, with its default dialer and with a dialer of the user, because
+	// Dial could change the offer only for some server names, addresses,
+	// dialers or options. The local listener stops each handshake before the
 	// certificate, so VerifyConnection records nothing, and Dial sends no
 	// password.
 	localHost := host
@@ -185,6 +189,8 @@ func TestTLSKeyExchange(t *testing.T) {
 	if len(reference) != 1 {
 		t.Fatalf("a plain crypto/tls client made %d connections, want 1", len(reference))
 	}
+	startEnv, startSet := os.LookupEnv("GODEBUG")
+	configFields := tlsConfigFields(tlsConfig)
 	// requireOffer also runs after the dial to the remote server, because Dial
 	// could change the TLS configuration of the caller or GODEBUG after a
 	// handshake.
@@ -193,20 +199,15 @@ func TestTLSKeyExchange(t *testing.T) {
 		mu.Lock()
 		before := len(states)
 		mu.Unlock()
-		offered := recordClientHellos(t, stopWithAlert, func(ctx context.Context, addr string) {
-			local := opt
-			local.Address = addr
-			if localHost != "" {
-				local.Address = loopbackAddress(addr, localHost)
-			}
-			withLoopbackResolver(localHost != "", func() {
-				if client, err := Dial(ctx, local); err == nil {
-					_ = client.Close()
-				}
-			})
+		offered := recordClientHellosWindow(t, stopWithAlert, lateConnectionWindow, func(ctx context.Context, addr string) {
+			dialLocal(ctx, opt, addr, localHost, false)
+			dialLocal(ctx, opt, addr, localHost, true)
 		})
-		requireSameClientHellos(t, reference, offered, "ClientHellos of Dial with the options of the remote server, %s", when)
+		requireSameClientHellos(t, []clientHello{reference[0], reference[0]}, offered,
+			"ClientHellos of Dial with the options of the remote server, with the default dialer and with a dialer of the user, %s", when)
+		requireGODEBUG(t, startEnv, startSet, when)
 		requireStartGODEBUG(t, r.TLS, localHost, reference)
+		requireSameTLSConfig(t, configFields, tlsConfig, when)
 		mu.Lock()
 		defer mu.Unlock()
 		if n := len(states) - before; n != 0 {
@@ -233,6 +234,9 @@ func TestTLSKeyExchange(t *testing.T) {
 			}
 		})
 		pingErr = client.Ping(ctx)
+		// The count below also sees a connection that the client starts in the
+		// background after the ping.
+		time.Sleep(lateConnectionWindow)
 	}
 
 	// Log the handshakes also when the dial or the ping fails after them.
@@ -331,11 +335,13 @@ func requireSameClientHellos(t *testing.T, want, got []clientHello, msg string, 
 // the defaults of crypto/tls, with the hybrid group X25519MLKEM768 and X25519
 // (requireDefaultGroups), the lists, the ALPN protocols, the cipher suites,
 // the server name and the TLS versions that the user sets or leaves at zero, a
-// ClickHouse Cloud host name in the address, and the GODEBUG settings of the
-// user. Dial
-// must make one TLS connection, also when the server stops the handshake after
-// the ClientHello in any way of helloStops, and no other connection. The
-// negotiated group of TestTLSKeyExchange cannot show what the client offers.
+// ClickHouse Cloud host name in the address, the default dialer and a dialer
+// of the user, and the GODEBUG settings of the user, also when they change
+// after a dial. Dial must make one TLS connection, also when the server stops
+// the handshake after the ClientHello in any way of helloStops, and no other
+// connection, also not later in the background, and it must not change the
+// TLS configuration that it gets. The negotiated group of TestTLSKeyExchange
+// cannot show what the client offers.
 // The test needs no server: a local listener records the ClientHello of each
 // TLS connection and stops the handshake.
 func TestTLSOfferedGroups(t *testing.T) {
@@ -374,17 +380,34 @@ func TestTLSOfferedGroups(t *testing.T) {
 		{"ZeroConfigCloudHost", cloudHostExample, &tls.Config{}},
 		{"UserClassicalNoServerName", "", &tls.Config{CurvePreferences: []tls.CurveID{tls.CurveP256}}},
 	}
+	// A dialer of the user replaces the default dialer of Dial, which then
+	// takes another way to tls.Dialer: the cases with a host name, and the
+	// default case, run also with one.
+	type offerCase struct {
+		name       string
+		host       string
+		config     *tls.Config
+		userDialer bool
+	}
+	var all []offerCase
+	for _, tt := range cases {
+		all = append(all, offerCase{tt.name, tt.host, tt.config, false})
+		if tt.name == "Default" || tt.host != "" {
+			all = append(all, offerCase{tt.name + "UserDialer", tt.host, tt.config, true})
+		}
+	}
 	// The cases with the default groups and TLS versions of crypto/tls, which
 	// requireDefaultGroups checks.
 	var defaultCases []string
-	for _, tt := range cases {
+	for _, tt := range all {
 		if tt.config.CurvePreferences == nil && tt.config.MaxVersion == 0 {
 			defaultCases = append(defaultCases, t.Name()+"/"+tt.name)
 		}
 	}
-	for _, tt := range cases {
+	for _, tt := range all {
 		t.Run(tt.name, func(t *testing.T) {
 			config := tt.config
+			fields := tlsConfigFields(config)
 			want := recordClientHellos(t, stopWithAlert, plainDial(config, tt.host))
 			require.Len(t, want, 1, "connections of a plain crypto/tls client")
 			var got []clientHello
@@ -394,12 +417,19 @@ func TestTLSOfferedGroups(t *testing.T) {
 					// Dial gives up on the stalled handshake after this time.
 					timeout = 500 * time.Millisecond
 				}
-				hellos := recordClientHellos(t, stop, localDial(config, tt.host, timeout))
+				// With one stop, the listener also waits for a connection that
+				// Dial starts later, in the background.
+				var window time.Duration
+				if stop == stopWithAlert && os.Getenv(envOfferedGroupsChild) == "" {
+					window = lateConnectionWindow
+				}
+				hellos := recordClientHellosWindow(t, stop, window, localDial(config, tt.host, timeout, tt.userDialer))
 				requireSameClientHellos(t, want, hellos, "ClientHellos of the connections of Dial when the listener stops with %s", stop)
 				if stop == stopWithAlert {
 					got = hellos
 				}
 			}
+			requireSameTLSConfig(t, fields, config, "after the dials")
 			switch {
 			case slices.Contains(defaultCases, t.Name()):
 				requireDefaultGroups(t, got[0])
@@ -414,6 +444,28 @@ func TestTLSOfferedGroups(t *testing.T) {
 			requireStartGODEBUG(t, config, tt.host, want)
 		})
 	}
+	// GODEBUG settings that the user changes after Dial ran in the process:
+	// Dial must follow them, as a plain crypto/tls client does. A client that
+	// reads GODEBUG once, at its first dial, fails. The settings change the
+	// groups, the cipher suites and the signature schemes.
+	t.Run("GODEBUGAfterDial", func(t *testing.T) {
+		if os.Getenv(envOfferedGroupsChild) != "" {
+			t.Skip("in the new process")
+		}
+		config := &tls.Config{ServerName: "localhost"}
+		before := recordClientHellos(t, stopWithAlert, plainDial(config, ""))
+		requireSameClientHellos(t, before, recordClientHellos(t, stopWithAlert, localDial(config, "", 10*time.Second, false)),
+			"ClientHellos of Dial before the change of GODEBUG")
+		mlkem := "0"
+		if godebugValue(godebugSettings(), "tlsmlkem") == "0" {
+			mlkem = "1"
+		}
+		t.Setenv("GODEBUG", strings.TrimPrefix(os.Getenv("GODEBUG")+",tlsmlkem="+mlkem+",tlsrsakex=1,tlssha1=1", ","))
+		after := recordClientHellos(t, stopWithAlert, plainDial(config, ""))
+		require.False(t, reflect.DeepEqual(before, after), "the change of GODEBUG changes no ClientHello of a plain crypto/tls client")
+		requireSameClientHellos(t, after, recordClientHellos(t, stopWithAlert, localDial(config, "", 10*time.Second, false)),
+			"ClientHellos of Dial after the change of GODEBUG")
+	})
 	// The test runs again in new processes of the test binary, each with a
 	// GODEBUG variable at its start: no variable, an empty one, and settings of
 	// a user that change the default groups. Then requireStartGODEBUG and
@@ -499,14 +551,21 @@ func TestTLSOfferedGroups(t *testing.T) {
 // group and answers the native handshake and a ping as a ClickHouse server
 // does (serveNativePing): Dial and Ping must then pass. TestTLSOfferedGroups
 // stops each handshake after the ClientHello, so it cannot show a client that
-// drops a connection after the handshake. All the dials get one TLS
-// configuration, as the connections of chpool do, and its offer must stay that
-// of a plain crypto/tls client: Dial could change the configuration after a
-// handshake, for example to the group that the server selected. The test
-// needs no ClickHouse server.
+// drops a connection after the handshake. The dials go to localhost, and to a
+// ClickHouse Cloud host name with the TLS configuration of the remote server
+// of TestTLSKeyExchange, with the default dialer and with a dialer of the
+// user. The dials of each target get one TLS configuration, as the
+// connections of chpool do, and the clients stay open until the end of the
+// test. After the dials, the configuration must have the fields that it had
+// before, Dial must still send the ClientHello of a plain crypto/tls client
+// from before the dials, GODEBUG must be unchanged, and a server with a
+// certificate that the configuration does not trust must fail the dial: Dial
+// could change the configuration or GODEBUG after a handshake, for example to
+// the group that the server selected. The test needs no ClickHouse server.
 func TestTLSSelectedGroups(t *testing.T) {
-	cert, roots := localTLSCertificate(t)
-	clientConfig := &tls.Config{ServerName: "localhost", RootCAs: roots}
+	cert, roots := localTLSCertificate(t, "localhost", cloudHostExample)
+	untrusted, _ := localTLSCertificate(t, "localhost", cloudHostExample)
+	startEnv, startSet := os.LookupEnv("GODEBUG")
 	offer := recordClientHellos(t, stopWithAlert, plainDial(&tls.Config{ServerName: "localhost"}, ""))
 	require.Len(t, offer, 1)
 	require.NotEmpty(t, offer[0].SupportedCurves, "default key exchange groups")
@@ -525,73 +584,145 @@ func TestTLSSelectedGroups(t *testing.T) {
 			selections = append(selections, selection{"TLS12_" + group.String(), group, tls.VersionTLS12})
 		}
 	}
-	for _, tt := range selections {
-		t.Run(tt.name, func(t *testing.T) {
-			// GODEBUG settings, such as tlskex=pq, can remove TLS 1.2.
-			if !slices.Contains(offer[0].SupportedVersions, tt.version) {
-				t.Skipf("crypto/tls does not offer %s by default", tlsVersionName(tt.version))
+	targets := []struct {
+		name       string
+		host       string
+		config     *tls.Config
+		userDialer bool
+	}{
+		{"Localhost", "", &tls.Config{ServerName: "localhost", RootCAs: roots}, false},
+		{"CloudHost", cloudHostExample, &tls.Config{ServerName: cloudHostExample, MinVersion: tls.VersionTLS12, RootCAs: roots}, false},
+		{"CloudHostUserDialer", cloudHostExample, &tls.Config{ServerName: cloudHostExample, MinVersion: tls.VersionTLS12, RootCAs: roots}, true},
+	}
+	var clients []*Client
+	t.Cleanup(func() {
+		for _, client := range clients {
+			_ = client.Close()
+		}
+	})
+	for _, target := range targets {
+		dial := func(ctx context.Context, addr string) (*Client, error) {
+			opt := Options{Address: addr, TLS: target.config, DialTimeout: 10 * time.Second}
+			if target.host != "" {
+				opt.Address = loopbackAddress(addr, target.host)
 			}
+			if target.userDialer {
+				opt.Dialer = &net.Dialer{Timeout: opt.DialTimeout, Resolver: loopbackResolver()}
+			}
+			var (
+				client *Client
+				err    error
+			)
+			withLoopbackResolver(target.host != "" && !target.userDialer, func() {
+				client, err = Dial(ctx, opt)
+			})
+			return client, err
+		}
+		t.Run(target.name, func(t *testing.T) {
+			fields := tlsConfigFields(target.config)
+			plain := recordClientHellos(t, stopWithAlert, plainDial(target.config, target.host))
+			for i, tt := range selections {
+				t.Run(tt.name, func(t *testing.T) {
+					// GODEBUG settings, such as tlskex=pq, can remove TLS 1.2.
+					if !slices.Contains(offer[0].SupportedVersions, tt.version) {
+						t.Skipf("crypto/tls does not offer %s by default", tlsVersionName(tt.version))
+					}
+					ln, err := net.Listen("tcp", "127.0.0.1:0")
+					require.NoError(t, err)
+					defer func() { _ = ln.Close() }()
+					type result struct {
+						state tls.ConnectionState
+						err   error
+					}
+					done := make(chan result, 1)
+					go func() {
+						conn, err := ln.Accept()
+						if err != nil {
+							done <- result{err: err}
+							return
+						}
+						defer func() { _ = conn.Close() }()
+						_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+						server := tls.Server(conn, &tls.Config{
+							Certificates:     []tls.Certificate{cert},
+							CurvePreferences: []tls.CurveID{tt.group},
+							MinVersion:       tt.version,
+							MaxVersion:       tt.version,
+						})
+						if err := server.Handshake(); err != nil {
+							done <- result{err: errors.Wrap(err, "TLS handshake")}
+							return
+						}
+						done <- result{state: server.ConnectionState(), err: serveNativePing(server)}
+					}()
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					client, dialErr := dial(ctx, ln.Addr().String())
+					var pingErr error
+					if dialErr == nil {
+						clients = append(clients, client)
+						pingErr = client.Ping(ctx)
+					} else {
+						// A dial that fails before it connects: the server gets no
+						// connection, and the error of Dial says why.
+						_ = ln.Close()
+					}
+					var r result
+					select {
+					case r = <-done:
+					case <-ctx.Done():
+						t.Fatalf("the server got no connection (Dial: %v)", dialErr)
+					}
+					require.NoError(t, dialErr, "Dial with %s and %s (server: %v)", tt.group, tlsVersionName(tt.version), r.err)
+					require.NoError(t, pingErr, "Ping with %s and %s (server: %v)", tt.group, tlsVersionName(tt.version), r.err)
+					require.NoError(t, r.err, "server")
+					require.Equal(t, tt.group, r.state.CurveID, "key exchange group")
+					require.Equal(t, tt.version, r.state.Version, "TLS version")
+					if i == 0 {
+						// The first selection of each target also waits for a
+						// connection that the client starts later, in the background.
+						require.NoError(t, ln.(*net.TCPListener).SetDeadline(time.Now().Add(lateConnectionWindow)))
+						if conn, err := ln.Accept(); err == nil {
+							_ = conn.Close()
+							t.Fatal("the client made a second connection after the ping")
+						}
+					}
+				})
+			}
+			// The dials kept the TLS configuration that they got and GODEBUG,
+			// also while their clients are open.
+			requireSameTLSConfig(t, fields, target.config, "after the dials")
+			requireGODEBUG(t, startEnv, startSet, "after the dials")
+			requireSameClientHellos(t, plain,
+				recordClientHellos(t, stopWithAlert, plainDial(target.config, target.host)),
+				"ClientHellos of a plain crypto/tls client after the dials")
+			requireSameClientHellos(t, plain,
+				recordClientHellos(t, stopWithAlert, localDial(target.config, target.host, 10*time.Second, target.userDialer)),
+				"ClientHellos of Dial after the dials")
+			requireStartGODEBUG(t, target.config, target.host, plain)
+			// The configuration still trusts only its roots.
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
 			defer func() { _ = ln.Close() }()
-			type result struct {
-				state tls.ConnectionState
-				err   error
-			}
-			done := make(chan result, 1)
 			go func() {
 				conn, err := ln.Accept()
 				if err != nil {
-					done <- result{err: err}
 					return
 				}
 				defer func() { _ = conn.Close() }()
 				_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
-				server := tls.Server(conn, &tls.Config{
-					Certificates:     []tls.Certificate{cert},
-					CurvePreferences: []tls.CurveID{tt.group},
-					MinVersion:       tt.version,
-					MaxVersion:       tt.version,
-				})
-				if err := server.Handshake(); err != nil {
-					done <- result{err: errors.Wrap(err, "TLS handshake")}
-					return
-				}
-				done <- result{state: server.ConnectionState(), err: serveNativePing(server)}
+				_ = tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{untrusted}}).Handshake()
 			}()
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			client, dialErr := Dial(ctx, Options{
-				Address:     ln.Addr().String(),
-				TLS:         clientConfig,
-				DialTimeout: 10 * time.Second,
-			})
-			var pingErr error
+			client, dialErr := dial(ctx, ln.Addr().String())
 			if dialErr == nil {
-				pingErr = client.Ping(ctx)
 				_ = client.Close()
 			}
-			var r result
-			select {
-			case r = <-done:
-			case <-ctx.Done():
-				t.Fatal("the server got no connection")
-			}
-			require.NoError(t, dialErr, "Dial with %s and %s (server: %v)", tt.group, tlsVersionName(tt.version), r.err)
-			require.NoError(t, pingErr, "Ping with %s and %s (server: %v)", tt.group, tlsVersionName(tt.version), r.err)
-			require.NoError(t, r.err, "server")
-			require.Equal(t, tt.group, r.state.CurveID, "key exchange group")
-			require.Equal(t, tt.version, r.state.Version, "TLS version")
+			var verifyErr *tls.CertificateVerificationError
+			require.ErrorAs(t, dialErr, &verifyErr, "Dial to a server with a certificate that the TLS configuration does not trust")
 		})
 	}
-	// The dials did not change the TLS configuration that they got, or
-	// GODEBUG.
-	plainConfig := &tls.Config{ServerName: "localhost", RootCAs: roots}
-	plain := recordClientHellos(t, stopWithAlert, plainDial(plainConfig, ""))
-	requireSameClientHellos(t, plain,
-		recordClientHellos(t, stopWithAlert, localDial(clientConfig, "", 10*time.Second)),
-		"ClientHellos of Dial with the TLS configuration of the dials")
-	requireStartGODEBUG(t, plainConfig, "", plain)
 }
 
 // serveNativePing answers the native handshake and one ping of a client of
@@ -635,16 +766,16 @@ func serveNativePing(conn net.Conn) error {
 	return nil
 }
 
-// localTLSCertificate returns a new self-signed certificate for localhost and
-// a pool of trusted certificates with it.
-func localTLSCertificate(t *testing.T) (tls.Certificate, *x509.CertPool) {
+// localTLSCertificate returns a new self-signed certificate for the DNS names
+// and a pool of trusted certificates with it.
+func localTLSCertificate(t *testing.T, names ...string) (tls.Certificate, *x509.CertPool) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 	template := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "localhost"},
-		DNSNames:     []string{"localhost"},
+		Subject:      pkix.Name{CommonName: names[0]},
+		DNSNames:     names,
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
@@ -680,24 +811,35 @@ func plainDial(config *tls.Config, host string) func(ctx context.Context, addr s
 }
 
 // localDial returns a dial function for recordClientHellos that connects with
-// Dial with config and the dial timeout. With a host name, Dial gets that name
-// with the port of the listener, and the default resolver gives 127.0.0.1 for
-// it (withLoopbackResolver), so that Dial sees the host of the remote server in
-// the address and uses its default dialer.
-// Each dial gets config itself, not a copy, as each connection of chpool does,
-// so that a change of config by Dial changes the next ClientHello.
-func localDial(config *tls.Config, host string, timeout time.Duration) func(ctx context.Context, addr string) {
+// Dial with config and the dial timeout (dialLocal). Each dial gets config
+// itself, not a copy, as each connection of chpool does, so that a change of
+// config by Dial changes the next ClientHello.
+func localDial(config *tls.Config, host string, timeout time.Duration, userDialer bool) func(ctx context.Context, addr string) {
 	return func(ctx context.Context, addr string) {
-		opt := Options{Address: addr, TLS: config, DialTimeout: timeout}
-		if host != "" {
-			opt.Address = loopbackAddress(addr, host)
-		}
-		withLoopbackResolver(host != "", func() {
-			if client, err := Dial(ctx, opt); err == nil {
-				_ = client.Close()
-			}
-		})
+		dialLocal(ctx, Options{TLS: config, DialTimeout: timeout}, addr, host, userDialer)
 	}
+}
+
+// dialLocal calls Dial with opt to a local listener at addr, and closes the
+// client. With a host name, Dial gets that name with the port of addr, so
+// that Dial sees the host of the remote server in the address. Then, with
+// userDialer, a *net.Dialer of the user with loopbackResolver gives
+// 127.0.0.1 for the name; else the default dialer of Dial does, with the
+// default resolver set to loopbackResolver while Dial runs
+// (withLoopbackResolver).
+func dialLocal(ctx context.Context, opt Options, addr, host string, userDialer bool) {
+	opt.Address = addr
+	if host != "" {
+		opt.Address = loopbackAddress(addr, host)
+	}
+	if userDialer {
+		opt.Dialer = &net.Dialer{Timeout: opt.DialTimeout, Resolver: loopbackResolver()}
+	}
+	withLoopbackResolver(host != "" && !userDialer, func() {
+		if client, err := Dial(ctx, opt); err == nil {
+			_ = client.Close()
+		}
+	})
 }
 
 // loopbackAddress returns host with the port of addr.
@@ -801,6 +943,54 @@ func requireStartGODEBUG(t *testing.T, config *tls.Config, host string, hellos [
 		now, nowSet, env, set)
 	again := recordClientHellos(t, stopWithAlert, plainDial(config, host))
 	requireSameClientHellos(t, hellos, again, "ClientHello of a plain crypto/tls client with the GODEBUG settings of the process start")
+}
+
+// requireGODEBUG checks that the GODEBUG variable is still env (set: set), the
+// value that the test read before its dials. Dial could change it, also on a
+// system with no /proc/self/environ, where requireStartGODEBUG can do nothing.
+func requireGODEBUG(t *testing.T, env string, set bool, when string) {
+	t.Helper()
+	now, nowSet := os.LookupEnv("GODEBUG")
+	require.True(t, now == env && nowSet == set,
+		"GODEBUG is %q (set: %t) %s, but it was %q (set: %t) before the dials", now, nowSet, when, env, set)
+}
+
+// tlsConfigFields returns the exported fields of a TLS configuration, with the
+// address of each function, so that a test can see a change of the
+// configuration that changes no ClientHello, such as InsecureSkipVerify, a
+// KeyLogWriter or a verify callback.
+func tlsConfigFields(config *tls.Config) map[string]any {
+	fields := make(map[string]any)
+	v := reflect.ValueOf(config).Elem()
+	for i := range v.NumField() {
+		field := v.Type().Field(i)
+		if !field.IsExported() {
+			continue
+		}
+		if f := v.Field(i); f.Kind() == reflect.Func {
+			fields[field.Name] = f.Pointer()
+		} else {
+			fields[field.Name] = f.Interface()
+		}
+	}
+	return fields
+}
+
+// requireSameTLSConfig checks that a TLS configuration has the fields of
+// tlsConfigFields that it had before the dials. The message names only the
+// fields, because the server name can be the host of the remote server.
+func requireSameTLSConfig(t *testing.T, before map[string]any, config *tls.Config, when string) {
+	t.Helper()
+	var changed []string
+	for name, value := range tlsConfigFields(config) {
+		if !reflect.DeepEqual(before[name], value) {
+			changed = append(changed, name)
+		}
+	}
+	if len(changed) > 0 {
+		slices.Sort(changed)
+		t.Fatalf("the TLS configuration of the dials has other values in the fields %v %s", changed, when)
+	}
 }
 
 // requireDefaultGroups checks a ClientHello of a TLS configuration with no
@@ -927,6 +1117,14 @@ var stopAlerts = map[helloStop]byte{
 // handshake after the ClientHello, as stop says.
 func recordClientHellos(t *testing.T, stop helloStop, dial func(ctx context.Context, addr string)) []clientHello {
 	t.Helper()
+	return recordClientHellosWindow(t, stop, 0, dial)
+}
+
+// recordClientHellosWindow is recordClientHellos with a listener that also
+// takes the connections that start in the window after dial, for example a
+// connection that the client starts later, in the background.
+func recordClientHellosWindow(t *testing.T, stop helloStop, window time.Duration, dial func(ctx context.Context, addr string)) []clientHello {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	var (
@@ -1036,6 +1234,7 @@ func recordClientHellos(t *testing.T, stop helloStop, dial func(ctx context.Cont
 	case <-ctx.Done():
 		t.Fatal("the listener did not get the last connection")
 	}
+	time.Sleep(window)
 	require.NoError(t, last.Close())
 	require.NoError(t, ln.Close())
 	wg.Wait()
@@ -1489,15 +1688,17 @@ func TestTLSKeyExchangeLogFields(t *testing.T) {
 		// list: a lone hybrid group (tlskex=pq), a hybrid group with a second
 		// one, a hybrid group with its classical part (two key shares, also in
 		// FIPS 140-3 mode and with tlskex=no256ecc), and classical groups with
-		// no X25519 (FIPS 140-3 mode with tlsmlkem=0). Some settings leave
-		// only lists for which crypto/tls sends one key share, the first offered
-		// group (tlsmlkem=0 on Go 1.26, tlskex=pq, and FIPS 140-3 mode or
-		// tlskex=no256ecc with tlssecpmlkem=0): there, no real ClientHello can
-		// show a recorder that reports the first offered group as the key share.
-		ran := 0
-		for _, tt := range []struct {
+		// no X25519 (FIPS 140-3 mode with tlsmlkem=0). On some Go releases,
+		// some settings leave only lists for which crypto/tls sends one key
+		// share, the first offered group (Go 1.26 with tlsmlkem=0, also in FIPS
+		// 140-3 mode; Go 1.26.12 and 1.27.5 with tlskex=pq): there, no real
+		// ClientHello can show a recorder that reports the first offered group
+		// as the key share.
+		type entry struct {
 			curves, shares []tls.CurveID
-		}{
+		}
+		var ran []entry
+		for _, tt := range []entry{
 			{[]tls.CurveID{tls.CurveP256}, []tls.CurveID{tls.CurveP256}},
 			{[]tls.CurveID{tls.X25519, tls.CurveP256}, []tls.CurveID{tls.X25519}},
 			{[]tls.CurveID{tls.X25519MLKEM768, tls.X25519}, []tls.CurveID{tls.X25519MLKEM768, tls.X25519}},
@@ -1517,7 +1718,7 @@ func TestTLSKeyExchangeLogFields(t *testing.T) {
 				t.Logf("skip %v: crypto/tls offers %v", tt.curves, offered)
 				continue
 			}
-			ran++
+			ran = append(ran, tt)
 			// crypto/tls sends a ClientHello of this size in one record.
 			require.Len(t, hello, 5+int(binary.BigEndian.Uint16(hello[3:5])), "records of the ClientHello")
 			// recordClientHellos gives all the key shares, not the offered groups.
@@ -1545,7 +1746,23 @@ func TestTLSKeyExchangeLogFields(t *testing.T) {
 			_, err = keyShareGroups(append([]byte{22, 3, 1, byte(len(half) >> 8), byte(len(half))}, half...))
 			require.Error(t, err)
 		}
-		require.NotZero(t, ran, "no list of key exchange groups ran")
+		require.NotEmpty(t, ran, "no list of key exchange groups ran")
+		// Two connections to one listener, with the first and the last list
+		// that ran: the recorder gives an entry for each connection, in their
+		// order, each with its own groups and key shares.
+		if first, last := ran[0], ran[len(ran)-1]; len(ran) < 2 {
+			t.Logf("skip two connections: one list ran")
+		} else {
+			hellos := recordClientHellos(t, stopWithAlert, func(ctx context.Context, addr string) {
+				plainDial(&tls.Config{ServerName: "localhost", CurvePreferences: first.curves}, "")(ctx, addr)
+				plainDial(&tls.Config{ServerName: "localhost", CurvePreferences: last.curves}, "")(ctx, addr)
+			})
+			require.Len(t, hellos, 2, "entries for two connections")
+			for i, want := range []entry{first, last} {
+				require.Equal(t, want.curves, hellos[i].SupportedCurves, "connection %d", i)
+				require.Equal(t, want.shares, hellos[i].KeyShares, "connection %d", i)
+			}
+		}
 		invalid := [][]byte{
 			nil,
 			{22, 3, 1, 0, 9},    // a record that the data does not hold
