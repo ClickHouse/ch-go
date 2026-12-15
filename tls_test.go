@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"regexp"
 	"runtime"
 	"runtime/debug"
@@ -35,6 +36,9 @@ const (
 	// CH_EXPECT_HYBRID_KEX=1, the TLS handshake must also use a hybrid
 	// post-quantum key exchange.
 	envExpectHybridKEX = "CH_EXPECT_HYBRID_KEX"
+	// envOfferedGroupsChild marks the new process of the test binary that
+	// TestTLSOfferedGroups/UserGODEBUG starts.
+	envOfferedGroupsChild = "CH_GO_TEST_OFFERED_GROUPS_CHILD"
 )
 
 // hybridKeyExchanges are the hybrid post-quantum key exchanges of crypto/tls.
@@ -60,8 +64,12 @@ func defaultModeAccepts(state tls.ConnectionState, defaultKeyShares []tls.CurveI
 }
 
 // dottedName matches a name with a dot, for example a DNS name of a
-// certificate (also with a wildcard), an IPv4 address or a version.
-var dottedName = regexp.MustCompile(`[0-9A-Za-z_*-]+(?:\.[0-9A-Za-z_*-]+)+`)
+// certificate (also with a wildcard), an e-mail address, an IPv4 address or a
+// version.
+var dottedName = regexp.MustCompile(`[0-9A-Za-z_*@-]+(?:\.[0-9A-Za-z_*@-]+)+`)
+
+// urlText matches a URL.
+var urlText = regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>]+`)
 
 // ipAddress matches an IP address with a port, as in the error of a
 // connection: an IPv4 address, or an IPv6 address in brackets. A version such
@@ -88,8 +96,9 @@ var ipAddress = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}:\d+|\[[0-9A-Fa-f:.
 //
 // The test logs one PQ-TLS line for each TLS connection, with the same keys
 // as the tests of the other ClickHouse clients. No message of the test names
-// the host, the user, the password or another name with a dot (a certificate
-// name, an IP address), and a server error shows only its code.
+// the host, the user, the password, a URL, the IP address of a connection or
+// another name with a dot (a certificate name, an IPv4 address), and a server
+// error shows only its code.
 func TestTLSKeyExchange(t *testing.T) {
 	expectTLS13 := envFlag(t, envExpectTLS13)
 	strict := envFlag(t, envExpectHybridKEX)
@@ -193,18 +202,14 @@ func TestTLSKeyExchange(t *testing.T) {
 	}
 	// The key shares of a plain crypto/tls client with the same configuration,
 	// from a local listener.
-	defaultHellos := recordClientHellos(t, func(ctx context.Context, addr string) {
-		c, err := (&tls.Dialer{Config: r.TLS.Clone()}).DialContext(ctx, "tcp", addr)
-		if err == nil {
-			_ = c.Close()
-		}
-	})
+	defaultHellos := recordClientHellos(t, stopWithAlert, plainDial(r.TLS))
 	require.Len(t, defaultHellos, 1)
 	if len(r.TLS.CurvePreferences) == 0 {
 		requireDefaultGroups(t, defaultHellos[0])
 	}
 	defaultKeyShares := defaultHellos[0].KeyShares
 	require.NotEmpty(t, defaultKeyShares)
+	requireStartGODEBUG(t, r.TLS, defaultHellos[0])
 	if !defaultModeAccepts(state, defaultKeyShares) {
 		t.Fatalf("key exchange group is %s with no HelloRetryRequest, want a hybrid post-quantum group such as X25519MLKEM768, or a group of the default key shares %v",
 			group, defaultKeyShares)
@@ -215,45 +220,103 @@ func TestTLSKeyExchange(t *testing.T) {
 // exchange groups, the key shares and the TLS versions of its TLS
 // configuration, as a plain crypto/tls client with that configuration does:
 // the defaults of crypto/tls, with the hybrid group X25519MLKEM768 and X25519
-// (requireDefaultGroups), and a list that the user sets. The negotiated group
-// of TestTLSKeyExchange cannot show what the client offers. The test needs no
-// server: a local listener records the ClientHello of each TLS connection and
-// stops the handshake.
+// (requireDefaultGroups), the lists and the minimum TLS version that the user
+// sets, and the GODEBUG settings of the user. Dial must make one TLS
+// connection, also when the server closes the connection after the
+// ClientHello. The negotiated group of TestTLSKeyExchange cannot show what the
+// client offers. The test needs no server: a local listener records the
+// ClientHello of each TLS connection and stops the handshake.
 func TestTLSOfferedGroups(t *testing.T) {
 	for _, tt := range []struct {
-		name   string
-		curves []tls.CurveID
+		name       string
+		curves     []tls.CurveID
+		minVersion uint16
 	}{
-		{"Default", nil},
-		{"User", []tls.CurveID{tls.CurveP256, tls.X25519MLKEM768}},
+		{"Default", nil, tls.VersionTLS12},
+		{"User", []tls.CurveID{tls.CurveP256, tls.X25519MLKEM768}, tls.VersionTLS12},
+		{"UserClassical", []tls.CurveID{tls.CurveP256}, tls.VersionTLS12},
+		{"TLS13", nil, tls.VersionTLS13},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			config := &tls.Config{
 				ServerName:       "localhost",
-				MinVersion:       tls.VersionTLS12,
+				MinVersion:       tt.minVersion,
 				CurvePreferences: tt.curves,
 			}
-			want := recordClientHellos(t, func(ctx context.Context, addr string) {
-				conn, err := (&tls.Dialer{Config: config.Clone()}).DialContext(ctx, "tcp", addr)
-				if err == nil {
-					_ = conn.Close()
-				}
-			})
-			got := recordClientHellos(t, func(ctx context.Context, addr string) {
+			dial := func(ctx context.Context, addr string) {
 				client, err := Dial(ctx, Options{Address: addr, TLS: config.Clone(), DialTimeout: 10 * time.Second})
 				if err == nil {
 					_ = client.Close()
 				}
-			})
+			}
+			got := recordClientHellos(t, stopWithAlert, dial)
+			closed := recordClientHellos(t, stopWithClose, dial)
+			want := recordClientHellos(t, stopWithAlert, plainDial(config))
 			require.Len(t, want, 1)
 			require.NotEmpty(t, want[0].KeyShares)
 			require.Len(t, got, 1, "number of TLS connections of Dial")
 			require.Equal(t, want[0], got[0], "ClientHello of Dial")
+			require.Len(t, closed, 1, "number of TLS connections of Dial when the server closes the connection")
+			require.Equal(t, want[0], closed[0], "ClientHello of Dial when the server closes the connection")
 			if tt.curves == nil {
 				requireDefaultGroups(t, got[0])
 			}
+			requireStartGODEBUG(t, config, want[0])
 		})
 	}
+	// A GODEBUG setting of the user that changes the default groups: the test
+	// runs again in a new process of the test binary that gets the setting at
+	// its start, so that requireStartGODEBUG and requireDefaultGroups check it.
+	t.Run("UserGODEBUG", func(t *testing.T) {
+		if os.Getenv(envOfferedGroupsChild) != "" {
+			t.Skip("in the new process")
+		}
+		start, ok := startGODEBUG()
+		if !ok {
+			t.Skip("no /proc/self/environ")
+		}
+		for _, setting := range []string{"tlsmlkem=0", "tlssecpmlkem=0"} {
+			env := slices.DeleteFunc(os.Environ(), func(entry string) bool {
+				return strings.HasPrefix(entry, "GODEBUG=")
+			})
+			cmd := exec.Command(os.Args[0], "-test.run=^TestTLSOfferedGroups$", "-test.count=1", "-test.v")
+			cmd.Env = append(env, "GODEBUG="+strings.Trim(start+","+setting, ","), envOfferedGroupsChild+"=1")
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "GODEBUG %s:\n%s", setting, out)
+			require.Contains(t, string(out), "--- PASS: TestTLSOfferedGroups/Default", "GODEBUG %s", setting)
+		}
+	})
+}
+
+// plainDial returns a dial function for recordClientHellos that connects with
+// a plain crypto/tls client with config.
+func plainDial(config *tls.Config) func(ctx context.Context, addr string) {
+	return func(ctx context.Context, addr string) {
+		conn, err := (&tls.Dialer{Config: config.Clone()}).DialContext(ctx, "tcp", addr)
+		if err == nil {
+			_ = conn.Close()
+		}
+	}
+}
+
+// requireStartGODEBUG checks that a plain crypto/tls client with config sends
+// hello, its ClientHello with the GODEBUG settings of the process now, also
+// with the GODEBUG settings that the process got at its start. Code in the
+// process, also in a package that ch imports, can change GODEBUG with
+// os.Setenv, and crypto/tls then changes the offer of each client of the
+// process, also of a plain client: a comparison with a plain client cannot
+// show it. The check sets GODEBUG for the rest of the test, so call it last.
+// It needs /proc/self/environ, and does nothing on other systems.
+func requireStartGODEBUG(t *testing.T, config *tls.Config, hello clientHello) {
+	t.Helper()
+	env, ok := startGODEBUG()
+	if !ok {
+		return
+	}
+	t.Setenv("GODEBUG", env)
+	start := recordClientHellos(t, stopWithAlert, plainDial(config))
+	require.Len(t, start, 1)
+	require.Equal(t, start[0], hello, "ClientHello of a plain crypto/tls client with the GODEBUG settings of the process start")
 }
 
 // requireDefaultGroups checks that a ClientHello of a TLS configuration with
@@ -294,10 +357,19 @@ func (c *helloRecordingConn) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// helloStop is how the listener of recordClientHellos stops a handshake after
+// the ClientHello.
+type helloStop int
+
+const (
+	stopWithAlert helloStop = iota // sends a TLS alert
+	stopWithClose                  // closes the connection with no alert
+)
+
 // recordClientHellos calls dial with the address of a local TLS listener, and
 // returns the ClientHello of each TLS connection to it. The listener stops
-// each handshake after the ClientHello.
-func recordClientHellos(t *testing.T, dial func(ctx context.Context, addr string)) []clientHello {
+// each handshake after the ClientHello, as stop says.
+func recordClientHellos(t *testing.T, stop helloStop, dial func(ctx context.Context, addr string)) []clientHello {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -324,6 +396,9 @@ func recordClientHellos(t *testing.T, dial func(ctx context.Context, addr string
 				KeyShares:         keyShares,
 				SupportedVersions: slices.Clone(info.SupportedVersions),
 			})
+			if stop == stopWithClose {
+				_ = conn.Close()
+			}
 			return nil, errors.New("ClientHello recorded")
 		},
 	}
@@ -485,19 +560,23 @@ func describeConnectionError(err error, host, user, password string) string {
 	return redactConnectionError(err.Error(), host, user, password)
 }
 
-// redactConnectionError removes the host, the user, the password, the IP
-// addresses of connections with their ports, and every other name with a dot
-// from the message of an error. A name with a dot can be a certificate name
-// or an address of another host, which a removal of known names misses. It
-// removes the host in any letter case and with no trailing dot. It removes
-// the user only as a whole word, because the built-in user default is also a
-// part of other words.
+// redactConnectionError removes URLs, the password, the IP addresses of
+// connections with their ports, every name with a dot, the host and the user
+// from the message of an error, in this order. A name with a dot can be a certificate name or
+// an address of another host, which a removal of known names misses. The
+// names with a dot go before the host, so that no label in front of the host
+// stays. It removes the host in any letter case and with no trailing dot. It
+// removes the user only as a whole word, because the built-in user default is
+// also a part of other words. An IPv6 address with no port stays.
 func redactConnectionError(msg, host, user, password string) string {
-	if name := strings.TrimSuffix(host, "."); name != "" {
-		msg = regexp.MustCompile(`(?i)`+regexp.QuoteMeta(name)).ReplaceAllLiteralString(msg, "<redacted>")
-	}
+	msg = urlText.ReplaceAllString(msg, "<redacted>")
 	if password != "" {
 		msg = strings.ReplaceAll(msg, password, "<redacted>")
+	}
+	msg = ipAddress.ReplaceAllString(msg, "<redacted>")
+	msg = dottedName.ReplaceAllString(msg, "<redacted>")
+	if name := strings.TrimSuffix(host, "."); name != "" {
+		msg = regexp.MustCompile(`(?i)`+regexp.QuoteMeta(name)).ReplaceAllLiteralString(msg, "<redacted>")
 	}
 	if user != "" {
 		word := regexp.MustCompile(`(^|[^0-9A-Za-z_])` + regexp.QuoteMeta(user) + `($|[^0-9A-Za-z_])`)
@@ -507,8 +586,7 @@ func redactConnectionError(msg, host, user, password string) string {
 			msg = word.ReplaceAllString(msg, "${1}<redacted>${2}")
 		}
 	}
-	msg = ipAddress.ReplaceAllString(msg, "<redacted>")
-	return dottedName.ReplaceAllString(msg, "<redacted>")
+	return msg
 }
 
 // godebugSettings returns the GODEBUG settings of the test binary now: the
@@ -525,11 +603,22 @@ func godebugSettings() string {
 // Linux, the value at the start comes from /proc/self/environ, which
 // os.Setenv does not change. On other systems, it is the current value.
 func externalGODEBUG() string {
-	environ, err := os.ReadFile("/proc/self/environ")
-	if err != nil {
+	env, ok := startGODEBUG()
+	if !ok {
 		return godebugSettings()
 	}
-	return withBuildGODEBUG(environValue(environ, "GODEBUG"))
+	return withBuildGODEBUG(env)
+}
+
+// startGODEBUG returns the GODEBUG environment variable at the start of the
+// process, from /proc/self/environ. ok is false when the system has no
+// /proc/self/environ.
+func startGODEBUG() (env string, ok bool) {
+	environ, err := os.ReadFile("/proc/self/environ")
+	if err != nil {
+		return "", false
+	}
+	return environValue(environ, "GODEBUG"), true
 }
 
 // environValue returns the value of the first entry of name in an
@@ -631,10 +720,15 @@ func TestTLSKeyExchangeLogFields(t *testing.T) {
 	})
 	t.Run("dottedName", func(t *testing.T) {
 		require.Equal(t,
-			"x509: certificate is valid for <redacted>, <redacted>, <redacted>, <redacted>, <redacted>, not localhost: connection refused... (version <redacted>)",
+			"x509: certificate is valid for <redacted>, <redacted>, <redacted>, <redacted>, <redacted>, not localhost: connection refused... (version <redacted>, <redacted>)",
 			dottedName.ReplaceAllString(
-				"x509: certificate is valid for *.us-east-2.aws.clickhouse.cloud, abc123.us-east-2.aws.ClickHouse.Cloud, abc123.us-west-2.aws.clickhouse-staging.com, db_1.internal.example, 10.0.0.1, not localhost: connection refused... (version 26.11.7.10)",
+				"x509: certificate is valid for *.us-east-2.aws.clickhouse.cloud, abc123.us-east-2.aws.ClickHouse.Cloud, abc123.us-west-2.aws.clickhouse-staging.com, db_1.internal.example, 10.0.0.1, not localhost: connection refused... (version 26.11.7.10, ops-oncall@corp.example)",
 				"<redacted>"))
+	})
+	t.Run("urlText", func(t *testing.T) {
+		require.Equal(t,
+			`Get "<redacted>": redirect to <redacted> failed`,
+			urlText.ReplaceAllString(`Get "https://login.example.com/sso/callback?token=s3cr3t": redirect to http://intranet/wiki failed`, "<redacted>"))
 	})
 	t.Run("ipAddress", func(t *testing.T) {
 		require.Equal(t,
@@ -679,6 +773,12 @@ func TestTLSKeyExchangeLogFields(t *testing.T) {
 				user: "default",
 				want: "x509: certificate is valid for <redacted>, <redacted>, not <redacted>; lookup <redacted> on <redacted>: no such host",
 			},
+			{
+				// A URL with a user, and a name with the user as its last label.
+				msg:  `redirect to "https://default:pw-secret@login.example/sso?token=s3cr3t"; database db.default`,
+				user: "default",
+				want: `redirect to "<redacted>"; database <redacted>`,
+			},
 		} {
 			require.Equal(t, tt.want, redactConnectionError(tt.msg, "abc123.us-east-2.aws.clickhouse.cloud", tt.user, "pw-secret"), tt.msg)
 		}
@@ -690,6 +790,13 @@ func TestTLSKeyExchangeLogFields(t *testing.T) {
 				redactConnectionError(`lookup db.example.com: no such host; x509: certificate is valid for DB.EXAMPLE.COM, not db.Example.com`, host, "", ""),
 				host)
 		}
+		// Names that end with the host, and a host with no dot.
+		require.Equal(t,
+			`x509: certificate is valid for <redacted>, <redacted>, not <redacted>`,
+			redactConnectionError(`x509: certificate is valid for prod-db1.clickhouse.corp.example, replica-7.Clickhouse.Corp.Example, not clickhouse.corp.example`, "clickhouse.corp.example", "", ""))
+		require.Equal(t,
+			`dial tcp: lookup <redacted>: no such host`,
+			redactConnectionError(`dial tcp: lookup DB-Host: no such host`, "db-host", "", ""))
 	})
 	t.Run("describeConnectionError", func(t *testing.T) {
 		auth := &Exception{Code: proto.ErrAuthenticationFailed, Name: "DB::Exception", Message: "default: Authentication failed (pw-secret)"}
@@ -771,12 +878,7 @@ func TestTLSKeyExchangeLogFields(t *testing.T) {
 		if fips140.Enabled() {
 			curves, shares = []tls.CurveID{tls.CurveP256, tls.CurveP384}, nil
 		}
-		hellos := recordClientHellos(t, func(ctx context.Context, addr string) {
-			c, err := (&tls.Dialer{Config: &tls.Config{ServerName: "localhost", CurvePreferences: curves}}).DialContext(ctx, "tcp", addr)
-			if err == nil {
-				_ = c.Close()
-			}
-		})
+		hellos := recordClientHellos(t, stopWithAlert, plainDial(&tls.Config{ServerName: "localhost", CurvePreferences: curves}))
 		require.Len(t, hellos, 1)
 		require.ElementsMatch(t, curves, hellos[0].SupportedCurves)
 		if shares != nil {
@@ -825,12 +927,7 @@ func TestTLSKeyExchangeLogFields(t *testing.T) {
 		t.Setenv("GODEBUG", os.Getenv("GODEBUG")+",tlsmlkem=0")
 		require.Equal(t, "no:tlsmlkem_disabled", hybridSupport(godebugSettings()))
 		require.Equal(t, want, externalGODEBUG())
-		hellos := recordClientHellos(t, func(ctx context.Context, addr string) {
-			c, err := (&tls.Dialer{Config: &tls.Config{ServerName: "localhost"}}).DialContext(ctx, "tcp", addr)
-			if err == nil {
-				_ = c.Close()
-			}
-		})
+		hellos := recordClientHellos(t, stopWithAlert, plainDial(&tls.Config{ServerName: "localhost"}))
 		require.Len(t, hellos, 1)
 		require.NotContains(t, hellos[0].SupportedCurves, tls.X25519MLKEM768)
 	})
