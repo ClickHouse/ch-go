@@ -380,9 +380,11 @@ func TestTLSOfferedGroups(t *testing.T) {
 		{"ZeroConfigCloudHost", cloudHostExample, &tls.Config{}},
 		{"UserClassicalNoServerName", "", &tls.Config{CurvePreferences: []tls.CurveID{tls.CurveP256}}},
 	}
-	// A dialer of the user replaces the default dialer of Dial, which then
-	// takes another way to tls.Dialer: the cases with a host name, and the
-	// default case, run also with one.
+	// Dial makes its TLS connections with a *net.Dialer from its options, or
+	// with a *net.Dialer of the user. The cases with a host name, the default
+	// case and the cases with lists, ALPN protocols and cipher suites of the
+	// user also run with a dialer of the user, so that a change of Dial that
+	// applies only to one of the two fails.
 	type offerCase struct {
 		name       string
 		host       string
@@ -392,7 +394,7 @@ func TestTLSOfferedGroups(t *testing.T) {
 	var all []offerCase
 	for _, tt := range cases {
 		all = append(all, offerCase{tt.name, tt.host, tt.config, false})
-		if tt.name == "Default" || tt.host != "" {
+		if tt.host != "" || slices.Contains([]string{"Default", "User", "UserProtocolsAndSuites"}, tt.name) {
 			all = append(all, offerCase{tt.name + "UserDialer", tt.host, tt.config, true})
 		}
 	}
@@ -417,10 +419,11 @@ func TestTLSOfferedGroups(t *testing.T) {
 					// Dial gives up on the stalled handshake after this time.
 					timeout = 500 * time.Millisecond
 				}
-				// With one stop, the listener also waits for a connection that
-				// Dial starts later, in the background.
+				// The listener also waits for a connection that Dial starts later,
+				// in the background: with each stop for the default case and the
+				// Cloud host name, and with one stop for the other cases.
 				var window time.Duration
-				if stop == stopWithAlert && os.Getenv(envOfferedGroupsChild) == "" {
+				if os.Getenv(envOfferedGroupsChild) == "" && (stop == stopWithAlert || tt.name == "Default" || tt.name == "CloudHost") {
 					window = lateConnectionWindow
 				}
 				hellos := recordClientHellosWindow(t, stop, window, localDial(config, tt.host, timeout, tt.userDialer))
@@ -545,9 +548,9 @@ func TestTLSOfferedGroups(t *testing.T) {
 
 // TestTLSSelectedGroups checks that Dial goes on with the TLS connection for
 // each key exchange group and TLS version that a server can select from the
-// default offer of crypto/tls: each group of the offer with TLS 1.3 (a group
-// with no key share after a HelloRetryRequest), and each classical group of
-// the offer with TLS 1.2. A local TLS server completes the handshake with one
+// offer of crypto/tls, with its defaults and with a group list of the user:
+// each group of the offer with TLS 1.3 (a group with no key share after a
+// HelloRetryRequest), and each classical group of the offer with TLS 1.2. A local TLS server completes the handshake with one
 // group and answers the native handshake and a ping as a ClickHouse server
 // does (serveNativePing): Dial and Ping must then pass. TestTLSOfferedGroups
 // stops each handshake after the ClientHello, so it cannot show a client that
@@ -566,24 +569,6 @@ func TestTLSSelectedGroups(t *testing.T) {
 	cert, roots := localTLSCertificate(t, "localhost", cloudHostExample)
 	untrusted, _ := localTLSCertificate(t, "localhost", cloudHostExample)
 	startEnv, startSet := os.LookupEnv("GODEBUG")
-	offer := recordClientHellos(t, stopWithAlert, plainDial(&tls.Config{ServerName: "localhost"}, ""))
-	require.Len(t, offer, 1)
-	require.NotEmpty(t, offer[0].SupportedCurves, "default key exchange groups")
-	type selection struct {
-		name    string
-		group   tls.CurveID
-		version uint16
-	}
-	var selections []selection
-	for _, group := range offer[0].SupportedCurves {
-		selections = append(selections, selection{group.String(), group, tls.VersionTLS13})
-	}
-	// TLS 1.2 has no hybrid groups.
-	for _, group := range offer[0].SupportedCurves {
-		if !slices.Contains(hybridKeyExchanges, group) {
-			selections = append(selections, selection{"TLS12_" + group.String(), group, tls.VersionTLS12})
-		}
-	}
 	targets := []struct {
 		name       string
 		host       string
@@ -593,6 +578,10 @@ func TestTLSSelectedGroups(t *testing.T) {
 		{"Localhost", "", &tls.Config{ServerName: "localhost", RootCAs: roots}, false},
 		{"CloudHost", cloudHostExample, &tls.Config{ServerName: cloudHostExample, MinVersion: tls.VersionTLS12, RootCAs: roots}, false},
 		{"CloudHostUserDialer", cloudHostExample, &tls.Config{ServerName: cloudHostExample, MinVersion: tls.VersionTLS12, RootCAs: roots}, true},
+		// A list of the user, not in the order of crypto/tls: a client that
+		// keeps only the group of a handshake fails the next selection.
+		{"UserList", "", &tls.Config{ServerName: "localhost", RootCAs: roots, CurvePreferences: []tls.CurveID{tls.CurveP256, tls.X25519MLKEM768, tls.X25519}}, false},
+		{"CloudHostUserListUserDialer", cloudHostExample, &tls.Config{ServerName: cloudHostExample, MinVersion: tls.VersionTLS12, RootCAs: roots, CurvePreferences: []tls.CurveID{tls.CurveP256, tls.X25519MLKEM768, tls.X25519}}, true},
 	}
 	var clients []*Client
 	t.Cleanup(func() {
@@ -620,13 +609,33 @@ func TestTLSSelectedGroups(t *testing.T) {
 		}
 		t.Run(target.name, func(t *testing.T) {
 			fields := tlsConfigFields(target.config)
+			// The groups and TLS versions come from what a plain crypto/tls
+			// client offers with the configuration: GODEBUG settings, such as
+			// tlskex=pq, can remove groups and TLS 1.2.
 			plain := recordClientHellos(t, stopWithAlert, plainDial(target.config, target.host))
+			require.Len(t, plain, 1)
+			require.NotEmpty(t, plain[0].SupportedCurves, "key exchange groups of a plain crypto/tls client")
+			type selection struct {
+				name    string
+				group   tls.CurveID
+				version uint16
+			}
+			var selections []selection
+			for _, group := range plain[0].SupportedCurves {
+				selections = append(selections, selection{group.String(), group, tls.VersionTLS13})
+			}
+			// TLS 1.2 has no hybrid groups.
+			if slices.Contains(plain[0].SupportedVersions, tls.VersionTLS12) {
+				for _, group := range plain[0].SupportedCurves {
+					if !slices.Contains(hybridKeyExchanges, group) {
+						selections = append(selections, selection{"TLS12_" + group.String(), group, tls.VersionTLS12})
+					}
+				}
+			} else {
+				t.Logf("crypto/tls does not offer TLS 1.2")
+			}
 			for i, tt := range selections {
 				t.Run(tt.name, func(t *testing.T) {
-					// GODEBUG settings, such as tlskex=pq, can remove TLS 1.2.
-					if !slices.Contains(offer[0].SupportedVersions, tt.version) {
-						t.Skipf("crypto/tls does not offer %s by default", tlsVersionName(tt.version))
-					}
 					ln, err := net.Listen("tcp", "127.0.0.1:0")
 					require.NoError(t, err)
 					defer func() { _ = ln.Close() }()
@@ -681,9 +690,15 @@ func TestTLSSelectedGroups(t *testing.T) {
 					if i == 0 {
 						// The first selection of each target also waits for a
 						// connection that the client starts later, in the background.
+						// The default resolver gives 127.0.0.1 for each host name
+						// meanwhile, as in the dial.
 						require.NoError(t, ln.(*net.TCPListener).SetDeadline(time.Now().Add(lateConnectionWindow)))
-						if conn, err := ln.Accept(); err == nil {
-							_ = conn.Close()
+						var second net.Conn
+						withLoopbackResolver(target.host != "" && !target.userDialer, func() {
+							second, _ = ln.Accept()
+						})
+						if second != nil {
+							_ = second.Close()
 							t.Fatal("the client made a second connection after the ping")
 						}
 					}
@@ -955,10 +970,12 @@ func requireGODEBUG(t *testing.T, env string, set bool, when string) {
 		"GODEBUG is %q (set: %t) %s, but it was %q (set: %t) before the dials", now, nowSet, when, env, set)
 }
 
-// tlsConfigFields returns the exported fields of a TLS configuration, with the
-// address of each function, so that a test can see a change of the
-// configuration that changes no ClientHello, such as InsecureSkipVerify, a
-// KeyLogWriter or a verify callback.
+// tlsConfigFields returns the exported fields of a TLS configuration, so that
+// a test can see a change of the configuration, also one that changes no
+// ClientHello, such as InsecureSkipVerify, a KeyLogWriter or a verify
+// callback. It gives the address of each function, a copy of each slice and
+// map (a change of an element in place otherwise changes the copy too), and a
+// clone of each pool of certificates.
 func tlsConfigFields(config *tls.Config) map[string]any {
 	fields := make(map[string]any)
 	v := reflect.ValueOf(config).Elem()
@@ -967,10 +984,24 @@ func tlsConfigFields(config *tls.Config) map[string]any {
 		if !field.IsExported() {
 			continue
 		}
-		if f := v.Field(i); f.Kind() == reflect.Func {
+		f := v.Field(i)
+		switch {
+		case f.Kind() == reflect.Func:
 			fields[field.Name] = f.Pointer()
-		} else {
-			fields[field.Name] = f.Interface()
+		case f.Kind() == reflect.Slice && !f.IsNil():
+			fields[field.Name] = reflect.AppendSlice(reflect.MakeSlice(f.Type(), 0, f.Len()), f).Interface()
+		case f.Kind() == reflect.Map && !f.IsNil():
+			m := reflect.MakeMapWithSize(f.Type(), f.Len())
+			for iter := f.MapRange(); iter.Next(); {
+				m.SetMapIndex(iter.Key(), iter.Value())
+			}
+			fields[field.Name] = m.Interface()
+		default:
+			if pool, ok := f.Interface().(*x509.CertPool); ok && pool != nil {
+				fields[field.Name] = pool.Clone()
+			} else {
+				fields[field.Name] = f.Interface()
+			}
 		}
 	}
 	return fields
@@ -983,6 +1014,12 @@ func requireSameTLSConfig(t *testing.T, before map[string]any, config *tls.Confi
 	t.Helper()
 	var changed []string
 	for name, value := range tlsConfigFields(config) {
+		if pool, ok := value.(*x509.CertPool); ok {
+			if saved, ok := before[name].(*x509.CertPool); !ok || !saved.Equal(pool) {
+				changed = append(changed, name)
+			}
+			continue
+		}
 		if !reflect.DeepEqual(before[name], value) {
 			changed = append(changed, name)
 		}
@@ -1234,7 +1271,10 @@ func recordClientHellosWindow(t *testing.T, stop helloStop, window time.Duration
 	case <-ctx.Done():
 		t.Fatal("the listener did not get the last connection")
 	}
-	time.Sleep(window)
+	// During the window, the default resolver gives 127.0.0.1 for each host
+	// name, so that a connection of the default dialer to a ClickHouse Cloud
+	// host name also reaches the listener.
+	withLoopbackResolver(window > 0, func() { time.Sleep(window) })
 	require.NoError(t, last.Close())
 	require.NoError(t, ln.Close())
 	wg.Wait()
