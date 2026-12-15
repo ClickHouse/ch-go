@@ -221,9 +221,10 @@ func TestTLSKeyExchange(t *testing.T) {
 		}
 	}
 	requireOffer("before the dial")
-	if len(r.TLS.CurvePreferences) == 0 {
-		requireDefaultGroups(t, reference[0])
-	}
+	// The test checks the default key exchange groups of crypto/tls, so a
+	// TLS configuration of the remote with a group list of its own fails.
+	require.Empty(t, r.TLS.CurvePreferences, "key exchange groups of the TLS configuration of the remote server")
+	requireDefaultGroups(t, reference[0])
 
 	// The test needs no database, so it dials the server itself instead of
 	// with Conn: an error of Conn can name the host. The deadline also
@@ -643,7 +644,7 @@ func TestTLSSelectedGroups(t *testing.T) {
 		// which must keep its fields.
 		var userDialer *net.Dialer
 		if target.userDialer {
-			userDialer = &net.Dialer{Timeout: 10 * time.Second, Resolver: loopbackResolver()}
+			userDialer = &net.Dialer{Timeout: 11 * time.Second, Resolver: loopbackResolver()}
 		}
 		dial := func(ctx context.Context, addr string) (*Client, error) {
 			opt := Options{Address: addr, TLS: target.config, DialTimeout: 10 * time.Second}
@@ -1220,7 +1221,9 @@ func dialLocal(t *testing.T, ctx context.Context, opt Options, addr, host string
 	}
 	var dialerFields map[string]any
 	if userDialer {
-		dialer := &net.Dialer{Timeout: opt.DialTimeout, Resolver: loopbackResolver()}
+		// A timeout of its own, so that a client that writes DialTimeout
+		// into the dialer of the user changes a field.
+		dialer := &net.Dialer{Timeout: opt.DialTimeout + 100*time.Millisecond, Resolver: loopbackResolver()}
 		dialerFields = exportedFields(dialer)
 		opt.Dialer = dialer
 	}
@@ -1747,12 +1750,17 @@ func keyShareGroups(data []byte) ([]tls.CurveID, error) {
 	return nil, nil
 }
 
-// withKeyShare returns a copy of a ClientHello in one record (from
-// plainClientHello) with one more key share, for group with key, at the end of
-// its key_share extension, and with the lengths that include it.
-func withKeyShare(t *testing.T, hello []byte, group tls.CurveID, key []byte) []byte {
+// withGroup returns a copy of a ClientHello in one record (from
+// plainClientHello) with one more group at the end of its supported_groups
+// extension, and a key share for it, with key, at the end of its key_share
+// extension (RFC 8446, section 4.2.8: each key share is for an offered
+// group), with the lengths that include them.
+func withGroup(t *testing.T, hello []byte, group tls.CurveID, key []byte) []byte {
 	t.Helper()
-	const extensionKeyShare = 51
+	const (
+		extensionSupportedGroups = 10
+		extensionKeyShare        = 51
+	)
 	// The record header (5 bytes), the handshake header (4), legacy_version
 	// (2) and random (32).
 	pos := 5 + 4 + 2 + 32
@@ -1760,30 +1768,39 @@ func withKeyShare(t *testing.T, hello []byte, group tls.CurveID, key []byte) []b
 	pos += 1 + int(hello[pos])                           // legacy_session_id
 	pos += 2 + int(binary.BigEndian.Uint16(hello[pos:])) // cipher_suites
 	pos += 1 + int(hello[pos])                           // legacy_compression_methods
-	extensions := pos
-	for pos += 2; pos+4 <= len(hello); {
-		typ, n := binary.BigEndian.Uint16(hello[pos:]), int(binary.BigEndian.Uint16(hello[pos+2:]))
-		if typ != extensionKeyShare {
-			pos += 4 + n
-			continue
+	require.Equal(t, len(hello), pos+2+int(binary.BigEndian.Uint16(hello[pos:])), "extensions of the ClientHello")
+	extensions := binary.BigEndian.AppendUint16(nil, 0)
+	var found []uint16
+	for rest := hello[pos+2:]; len(rest) > 0; {
+		require.GreaterOrEqual(t, len(rest), 4, "extension of the ClientHello")
+		typ, n := binary.BigEndian.Uint16(rest), int(binary.BigEndian.Uint16(rest[2:]))
+		require.GreaterOrEqual(t, len(rest), 4+n, "extension of the ClientHello")
+		data := slices.Clone(rest[4 : 4+n])
+		var add []byte
+		switch typ {
+		case extensionSupportedGroups:
+			add = binary.BigEndian.AppendUint16(nil, uint16(group))
+		case extensionKeyShare:
+			add = binary.BigEndian.AppendUint16(nil, uint16(group))
+			add = binary.BigEndian.AppendUint16(add, uint16(len(key)))
+			add = append(add, key...)
 		}
-		share := binary.BigEndian.AppendUint16(nil, uint16(group))
-		share = binary.BigEndian.AppendUint16(share, uint16(len(key)))
-		share = append(share, key...)
-		out := slices.Concat(hello[:pos+4+n], share, hello[pos+4+n:])
-		grow := func(at int) {
-			binary.BigEndian.PutUint16(out[at:], binary.BigEndian.Uint16(out[at:])+uint16(len(share)))
+		if add != nil {
+			// The list in the extension: its length, then its entries.
+			found = append(found, typ)
+			data = append(data, add...)
+			binary.BigEndian.PutUint16(data, binary.BigEndian.Uint16(data)+uint16(len(add)))
 		}
-		grow(3) // the record
-		size := int(out[6])<<16 | int(out[7])<<8 | int(out[8]) + len(share)
-		out[6], out[7], out[8] = byte(size>>16), byte(size>>8), byte(size) // the handshake message
-		grow(extensions)
-		grow(pos + 2) // the key_share extension
-		grow(pos + 4) // its client_shares
-		return out
+		extensions = binary.BigEndian.AppendUint16(extensions, typ)
+		extensions = binary.BigEndian.AppendUint16(extensions, uint16(len(data)))
+		extensions = append(extensions, data...)
+		rest = rest[4+n:]
 	}
-	t.Fatal("the ClientHello has no key_share extension")
-	return nil
+	require.ElementsMatch(t, []uint16{extensionSupportedGroups, extensionKeyShare}, found, "extensions of the ClientHello")
+	binary.BigEndian.PutUint16(extensions, uint16(len(extensions)-2))
+	body := slices.Concat(hello[9:pos], extensions)
+	msg := append([]byte{1, byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body))}, body...)
+	return append([]byte{hello[0], hello[1], hello[2], byte(len(msg) >> 8), byte(len(msg))}, msg...)
 }
 
 // helloReader reads the fields of a TLS handshake message. A read past the end
@@ -2277,8 +2294,8 @@ func TestTLSKeyExchangeLogFields(t *testing.T) {
 		// The recorder of the TLS tests counts the connections of a client and
 		// reads their ClientHellos. One listener gets connections of each kind,
 		// in a known order: a ClientHello in two parts, with a third key share
-		// for a group that crypto/tls does not know (crypto/tls sends at most
-		// two); a connection with no TLS; a ClientHello of crypto/tls; a
+		// for an offered group that crypto/tls does not know (crypto/tls sends
+		// at most two); a connection with no TLS; a ClientHello of crypto/tls; a
 		// connection that starts in the late window; a ClientHello that comes
 		// after the window; and a connection that sends nothing and stays open
 		// until after the window. The raw connections resolve no name with the
@@ -2292,8 +2309,9 @@ func TestTLSKeyExchangeLogFields(t *testing.T) {
 		require.Len(t, reference, 1)
 		const unknownGroup = tls.CurveID(0xfe01) // reserved for private use
 		three := reference[0]
+		three.SupportedCurves = append(slices.Clone(three.SupportedCurves), unknownGroup)
 		three.KeyShares = append(slices.Clone(three.KeyShares), unknownGroup)
-		edited := withKeyShare(t, hello, unknownGroup, make([]byte, 32))
+		edited := withGroup(t, hello, unknownGroup, make([]byte, 32))
 		dialer := &net.Dialer{Resolver: loopbackResolver()}
 		// exchange sends the parts with a pause between them, and returns what
 		// the listener sends until it closes the connection.
