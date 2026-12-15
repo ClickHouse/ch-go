@@ -695,8 +695,13 @@ func TestTLSSelectedGroups(t *testing.T) {
 			if plain[0].NoClientHello {
 				// GODEBUG settings of the user, such as tlskex=no256ecc with
 				// tlsmlkem=0, can allow no group of the configuration: crypto/tls
-				// then sends no ClientHello. Dial must fail and send no byte
-				// either: a client that goes on without TLS fails.
+				// then sends no ClientHello. Dial must make the same connections
+				// as the plain client (a second connection, with TLS or without,
+				// fails), fail, and send no byte: a client that goes on without
+				// TLS on the same connection fails too.
+				requireSameClientHellos(t, plain,
+					recordClientHellos(t, localDial(target.config, target.host, 10*time.Second, target.userDialer)),
+					"ClientHellos of Dial with a configuration that crypto/tls sends no ClientHello for")
 				requireDialSendsNothing(t, dial)
 				t.Skipf("crypto/tls sends no ClientHello for %v", target.config.CurvePreferences)
 			}
