@@ -13,7 +13,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"go/version"
-	"io"
 	"math/big"
 	"net"
 	"os"
@@ -54,16 +53,43 @@ const (
 // hybridKeyExchanges are the hybrid post-quantum key exchanges of crypto/tls.
 var hybridKeyExchanges = []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024}
 
-// goReleaseOffersHybrid is the table of the Go releases whose crypto/tls
-// offers the hybrid group X25519MLKEM768 by default: Go 1.24 and later. A
-// development build, which has no release version, is taken as a new release.
+// goHybridSupport is the support for a hybrid post-quantum key exchange that
+// each Go release must have, as rows of the first release that has it, in
+// release order: crypto/tls offers X25519MLKEM768 by default since Go 1.24
+// (Go 1.23 offers only the draft group X25519Kyber768Draft00). A backport to
+// an older release line gets a row for the first release of that line with
+// it, and a row for the next line.
+//
+// GODEBUG settings and FIPS 140-3 mode are not in the table.
 // requireDefaultGroups compares the table with the default offer of
-// crypto/tls, so a Go release that changes it fails the TLS tests.
-func goReleaseOffersHybrid(goVersion string) bool {
+// crypto/tls, so a GODEBUG setting that turns the hybrid groups off fails the
+// TLS tests, and so does a Go release that the table cannot place.
+var goHybridSupport = []struct {
+	since   string
+	support string
+}{
+	{"go1", "no:go_before_1.24"},
+	{"go1.24", "yes"},
+}
+
+// unknownGoRelease is the support of a Go release that goHybridSupport cannot
+// place, for example a development build. The TLS tests fail with it.
+const unknownGoRelease = "no:unknown_go_release"
+
+// hybridSupport returns the support of goHybridSupport for a Go release such
+// as go1.26.12, for the hybrid_support field of the PQ-TLS line: "yes",
+// "no:<reason>", or unknownGoRelease.
+func hybridSupport(goVersion string) string {
+	support := unknownGoRelease
 	if !version.IsValid(goVersion) {
-		return true
+		return support
 	}
-	return version.Compare(goVersion, "go1.24") >= 0
+	for _, row := range goHybridSupport {
+		if version.Compare(goVersion, row.since) >= 0 {
+			support = row.support
+		}
+	}
+	return support
 }
 
 // dottedName matches a name with a dot, for example a DNS name of a
@@ -89,9 +115,13 @@ var ipAddress = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}:\d+|\[[0-9A-Fa-f:.
 // TLS configuration (TestTLSOfferedGroups counts all the TLS connections of
 // Dial), with TLS 1.3 and a hybrid post-quantum key exchange, such as
 // X25519MLKEM768. An endpoint that does not offer a hybrid group yet fails the
-// test. Where hybridSupport says no (an old Go release, or GODEBUG tlsmlkem=0
-// from outside the process), the key exchange must be classical. go.mod
-// requires a Go release that offers X25519MLKEM768 by default.
+// test. On a Go release with no hybrid support by goHybridSupport, the key
+// exchange must be classical, and a Go release that the table cannot place
+// fails the test. go.mod requires a Go release that offers X25519MLKEM768 by
+// default. Before it connects to the remote server, the test checks the offer
+// of Dial with the TLS configuration of the remote server against a local
+// listener, so that a change of the client fails with its own message also
+// when the endpoint selects a classical group.
 //
 // The test logs one PQ-TLS line for each TLS connection, with the same keys
 // as the tests of the other ClickHouse clients. No message of the test names
@@ -111,6 +141,25 @@ func TestTLSKeyExchange(t *testing.T) {
 	require.NoError(t, err)
 	describe := func(e error) string {
 		return describeConnectionError(e, host, r.User, r.Password)
+	}
+
+	// The offer of a plain crypto/tls client with the TLS configuration of the
+	// remote server, from a local listener, must agree with goHybridSupport,
+	// and Dial must send the same ClientHello with this configuration: Dial
+	// could change the offer only for some server names.
+	reference := recordClientHellos(t, stopWithAlert, plainDial(r.TLS))
+	if len(reference) != 1 {
+		t.Fatalf("a plain crypto/tls client made %d connections, want 1", len(reference))
+	}
+	offered := recordClientHellos(t, stopWithAlert, func(ctx context.Context, addr string) {
+		local, err := Dial(ctx, Options{Address: addr, TLS: r.TLS.Clone(), DialTimeout: 10 * time.Second})
+		if err == nil {
+			_ = local.Close()
+		}
+	})
+	requireSameClientHellos(t, reference, offered, "ClientHellos of Dial with the TLS configuration of the remote server")
+	if len(r.TLS.CurvePreferences) == 0 {
+		requireDefaultGroups(t, reference[0])
 	}
 
 	// VerifyConnection only records the state of each handshake. It does not
@@ -157,7 +206,7 @@ func TestTLSKeyExchange(t *testing.T) {
 	handshakes := slices.Clone(states)
 	mu.Unlock()
 	// strict=1: the hybrid check is always on.
-	hybrid := hybridSupport(runtime.Version(), externalGODEBUG())
+	hybrid := hybridSupport(runtime.Version())
 	for _, state := range handshakes {
 		t.Logf("PQ-TLS protocol=native tls=%s group=%s hybrid_support=%s stack=Go %s crypto/tls cloud=%s strict=1",
 			tlsVersionName(state.Version),
@@ -187,29 +236,13 @@ func TestTLSKeyExchange(t *testing.T) {
 	require.NotZero(t, state.CurveID, "the TLS 1.3 handshake has no key exchange group")
 	group := keyExchangeGroupName(state.CurveID)
 	isHybrid := slices.Contains(hybridKeyExchanges, state.CurveID)
-	if hybrid == "yes" && !isHybrid {
+	switch {
+	case hybrid == unknownGoRelease:
+		t.Fatalf("key exchange group is %s, but goHybridSupport cannot place the Go release %s: add a row for it", group, runtime.Version())
+	case hybrid == "yes" && !isHybrid:
 		t.Fatalf("key exchange group is %s, want a hybrid post-quantum group such as X25519MLKEM768", group)
-	}
-	if hybrid != "yes" && isHybrid {
-		t.Fatalf("key exchange group is %s with hybrid_support=%s: update goReleaseOffersHybrid", group, hybrid)
-	}
-	// The offer of a plain crypto/tls client with the same configuration, from
-	// a local listener, must agree with hybridSupport, and Dial must send the
-	// same ClientHello with this configuration: Dial could change the offer
-	// only for some server names.
-	reference := recordClientHellos(t, stopWithAlert, plainDial(r.TLS))
-	if len(reference) != 1 {
-		t.Fatalf("a plain crypto/tls client made %d connections, want 1", len(reference))
-	}
-	offered := recordClientHellos(t, stopWithAlert, func(ctx context.Context, addr string) {
-		local, err := Dial(ctx, Options{Address: addr, TLS: r.TLS.Clone(), DialTimeout: 10 * time.Second})
-		if err == nil {
-			_ = local.Close()
-		}
-	})
-	requireSameClientHellos(t, reference, offered, "ClientHellos of Dial with the TLS configuration of the remote server")
-	if len(r.TLS.CurvePreferences) == 0 {
-		requireDefaultGroups(t, reference[0])
+	case hybrid != "yes" && isHybrid:
+		t.Fatalf("key exchange group is %s with hybrid_support=%s: update goHybridSupport", group, hybrid)
 	}
 	requireStartGODEBUG(t, r.TLS, reference)
 }
@@ -257,7 +290,7 @@ func TestTLSOfferedGroups(t *testing.T) {
 	if os.Getenv(envOfferedGroupsChild) != "" {
 		stops = []helloStop{stopWithAlert}
 	}
-	for _, tt := range []struct {
+	cases := []struct {
 		name       string
 		serverName string
 		curves     []tls.CurveID
@@ -265,6 +298,10 @@ func TestTLSOfferedGroups(t *testing.T) {
 		maxVersion uint16
 	}{
 		{"Default", "localhost", nil, tls.VersionTLS12, 0},
+		// The form of a ClickHouse Cloud host name: TestTLSKeyExchange fails
+		// with a classical Cloud endpoint, so a change of the offer only for
+		// such names must fail here too.
+		{"CloudServerName", "abc123.us-east-2.aws.clickhouse.cloud", nil, tls.VersionTLS12, 0},
 		{"User", "localhost", []tls.CurveID{tls.CurveP256, tls.X25519MLKEM768}, tls.VersionTLS12, 0},
 		{"UserClassical", "localhost", []tls.CurveID{tls.CurveP256}, tls.VersionTLS12, 0},
 		{"TLS13", "localhost", nil, tls.VersionTLS13, 0},
@@ -272,7 +309,16 @@ func TestTLSOfferedGroups(t *testing.T) {
 		// With no server name, the dialer takes it from the address.
 		{"ZeroConfig", "", nil, 0, 0},
 		{"UserClassicalNoServerName", "", []tls.CurveID{tls.CurveP256}, 0, 0},
-	} {
+	}
+	// The cases with the default groups and TLS versions of crypto/tls, which
+	// requireDefaultGroups checks.
+	var defaultCases []string
+	for _, tt := range cases {
+		if tt.curves == nil && tt.maxVersion == 0 {
+			defaultCases = append(defaultCases, t.Name()+"/"+tt.name)
+		}
+	}
+	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
 			config := &tls.Config{
 				ServerName:       tt.serverName,
@@ -304,7 +350,7 @@ func TestTLSOfferedGroups(t *testing.T) {
 				}
 			}
 			switch {
-			case tt.curves == nil && tt.maxVersion == 0:
+			case slices.Contains(defaultCases, t.Name()):
 				requireDefaultGroups(t, got[0])
 			case want[0].NoClientHello:
 				// GODEBUG settings of the user, such as tlskex=pq, can allow no
@@ -322,7 +368,9 @@ func TestTLSOfferedGroups(t *testing.T) {
 	// a user that change the default groups. Then requireStartGODEBUG and
 	// requireDefaultGroups check them. Each process runs twice: with
 	// /proc/self/environ where the system has it, and with envStartGODEBUG
-	// only, as on a system with no /proc/self/environ.
+	// only, as on a system with no /proc/self/environ. With tlsmlkem=0, each
+	// case with the default groups must fail with the message of
+	// requireDefaultGroups that names GODEBUG, and no other case may fail.
 	t.Run("UserGODEBUG", func(t *testing.T) {
 		if os.Getenv(envOfferedGroupsChild) != "" {
 			t.Skip("in the new process")
@@ -334,12 +382,15 @@ func TestTLSOfferedGroups(t *testing.T) {
 		for _, start := range []struct {
 			godebug string
 			set     bool
+			// wantFailure is a part of the message of the failure of each case
+			// with the default groups, or "" when the process must pass.
+			wantFailure string
 		}{
-			{"", false},
-			{"", true},
-			{"tlsmlkem=0", true},
-			{"tlssecpmlkem=0", true},
-			{"tlskex=pq", true},
+			{"", false, ""},
+			{"", true, ""},
+			{"tlsmlkem=0", true, "a GODEBUG setting turns the hybrid groups off"},
+			{"tlssecpmlkem=0", true, ""},
+			{"tlskex=pq", true, ""},
 		} {
 			godebug := start.godebug
 			if fips != "" {
@@ -370,9 +421,20 @@ func TestTLSOfferedGroups(t *testing.T) {
 				cmd := exec.Command(os.Args[0], "-test.run=^TestTLSOfferedGroups$", "-test.count=1", "-test.v")
 				cmd.Env = env
 				out, err := cmd.CombinedOutput()
-				require.NoError(t, err, "GODEBUG %q (set: %t, ignore /proc: %t):\n%s", godebug, start.set, ignoreProc, out)
-				require.Contains(t, string(out), "--- PASS: TestTLSOfferedGroups/Default",
-					"GODEBUG %q (set: %t, ignore /proc: %t)", godebug, start.set, ignoreProc)
+				desc := fmt.Sprintf("GODEBUG %q (set: %t, ignore /proc: %t)", godebug, start.set, ignoreProc)
+				if start.wantFailure == "" {
+					require.NoError(t, err, "%s:\n%s", desc, out)
+					require.Contains(t, string(out), "--- PASS: TestTLSOfferedGroups/Default (", desc)
+					continue
+				}
+				require.Error(t, err, "%s:\n%s", desc, out)
+				failures := regexp.MustCompile(`(?m)^ *--- FAIL: (\S+) `).FindAllStringSubmatch(string(out), -1)
+				var failed []string
+				for _, f := range failures {
+					failed = append(failed, f[1])
+				}
+				require.Equal(t, append([]string{"TestTLSOfferedGroups"}, defaultCases...), failed, "%s:\n%s", desc, out)
+				require.Equal(t, len(defaultCases), strings.Count(string(out), start.wantFailure), "%s:\n%s", desc, out)
 			}
 		}
 	})
@@ -381,7 +443,8 @@ func TestTLSOfferedGroups(t *testing.T) {
 // TestTLSSelectedGroups checks that Dial goes on with the TLS connection for
 // each key exchange group and TLS version that a server can select from the
 // default offer of crypto/tls: each group of the offer with TLS 1.3 (a group
-// with no key share after a HelloRetryRequest), and P-256 with TLS 1.2. A
+// with no key share after a HelloRetryRequest), and each classical group of
+// the offer with TLS 1.2. A
 // local TLS server completes the handshake with one group, and the client
 // must then send the hello of the native protocol over the connection. TestTLSOfferedGroups stops each handshake after the
 // ClientHello, so it cannot show a client that drops a connection after the
@@ -400,7 +463,12 @@ func TestTLSSelectedGroups(t *testing.T) {
 	for _, group := range offer[0].SupportedCurves {
 		selections = append(selections, selection{group.String(), group, tls.VersionTLS13})
 	}
-	selections = append(selections, selection{"TLS12", tls.CurveP256, tls.VersionTLS12})
+	// TLS 1.2 has no hybrid groups.
+	for _, group := range offer[0].SupportedCurves {
+		if !slices.Contains(hybridKeyExchanges, group) {
+			selections = append(selections, selection{"TLS12_" + group.String(), group, tls.VersionTLS12})
+		}
+	}
 	for _, tt := range selections {
 		t.Run(tt.name, func(t *testing.T) {
 			// FIPS 140-3 mode and GODEBUG settings can remove TLS 1.2 or P-256.
@@ -525,32 +593,38 @@ func requireStartGODEBUG(t *testing.T, config *tls.Config, hellos []clientHello)
 }
 
 // requireDefaultGroups checks a ClientHello of a TLS configuration with no
-// CurvePreferences against hybridSupport, with the GODEBUG settings from
-// outside the process (externalGODEBUG): for "yes", the hybrid group
-// X25519MLKEM768 with its key share; for "no", no hybrid group. When crypto/tls
-// does not do what the table of goReleaseOffersHybrid says, the message says
-// to update the table. It also requires X25519, except in FIPS 140-3 mode and
-// with a GODEBUG tlskex setting, which remove classical groups, and it fails a
-// ClientHello with no groups, which would pass the check for "no". A
-// comparison with a plain client in the same process does not show a change
-// of GODEBUG in the process, because the plain client changes too.
+// CurvePreferences against the support of goHybridSupport for the Go release
+// that runs the test: for "yes", the hybrid group X25519MLKEM768 with its key
+// share; for "no", no hybrid group; a Go release that the table cannot place
+// fails. GODEBUG settings are not in the table, so a setting that turns the
+// hybrid groups off (tlsmlkem=0) fails, with a message that names GODEBUG. It
+// also requires X25519, except in FIPS 140-3 mode and with a GODEBUG tlskex
+// setting from outside the process (externalGODEBUG), which remove classical
+// groups, and it fails a ClientHello with no groups, which would pass the
+// check for "no". A comparison with a plain client in the same process does
+// not show a change of GODEBUG in the process, because the plain client
+// changes too.
 func requireDefaultGroups(t *testing.T, hello clientHello) {
 	t.Helper()
 	require.False(t, hello.NoClientHello, "crypto/tls sends no ClientHello with its default key exchange groups")
 	require.NotEmpty(t, hello.SupportedCurves, "default key exchange groups")
-	godebug := externalGODEBUG()
-	support := hybridSupport(runtime.Version(), godebug)
-	if support == "yes" {
-		require.Contains(t, hello.SupportedCurves, tls.X25519MLKEM768,
-			"crypto/tls of %s offers no X25519MLKEM768 by default: if the Go release changed it, update goReleaseOffersHybrid", runtime.Version())
-		require.Contains(t, hello.KeyShares, tls.X25519MLKEM768, "default key shares")
-	} else {
+	switch support := hybridSupport(runtime.Version()); support {
+	case unknownGoRelease:
+		t.Fatalf("goHybridSupport cannot place the Go release %s: add a row for it", runtime.Version())
+	case "yes":
+		if !slices.Contains(hello.SupportedCurves, tls.X25519MLKEM768) || !slices.Contains(hello.KeyShares, tls.X25519MLKEM768) {
+			t.Fatalf("by goHybridSupport, crypto/tls of %s offers X25519MLKEM768 with a key share by default, but it offers %v with the key shares %v: a GODEBUG setting turns the hybrid groups off (GODEBUG settings of the test binary: %q), or the Go release changed the default (update goHybridSupport)",
+				runtime.Version(), hello.SupportedCurves, hello.KeyShares, godebugSettings())
+		}
+	default:
 		for _, id := range hybridKeyExchanges {
-			require.NotContains(t, hello.SupportedCurves, id,
-				"crypto/tls of %s offers %s by default, but hybrid_support=%s: update goReleaseOffersHybrid", runtime.Version(), id, support)
+			if slices.Contains(hello.SupportedCurves, id) {
+				t.Fatalf("crypto/tls of %s offers %s by default, but goHybridSupport gives hybrid_support=%s: update goHybridSupport",
+					runtime.Version(), id, support)
+			}
 		}
 	}
-	if !fips140.Enabled() && godebugValue(godebug, "tlskex") == "" {
+	if !fips140.Enabled() && godebugValue(externalGODEBUG(), "tlskex") == "" {
 		require.Contains(t, hello.SupportedCurves, tls.X25519, "default key exchange groups")
 	}
 }
@@ -829,31 +903,44 @@ func (r *helloReader) vector(lenBytes int) *helloReader {
 	return &helloReader{b: v, bad: r.bad}
 }
 
-// plainClientHello returns the first TLS record that a plain crypto/tls
-// client with config sends: its ClientHello. It returns nil when the client
-// sends nothing, for example because GODEBUG settings allow no group of
-// config.
-func plainClientHello(t *testing.T, config *tls.Config) []byte {
+// plainClientHello returns the bytes of the ClientHello that a plain
+// crypto/tls client with config sends, and the key exchange groups that a
+// crypto/tls server reads in it. It returns nil when the client sends nothing,
+// for example because GODEBUG settings allow no group of config. The groups
+// come from crypto/tls, not from the code of the TLS tests, so that a test of
+// that code can take its skip decisions from them.
+func plainClientHello(t *testing.T, config *tls.Config) ([]byte, []tls.CurveID) {
 	t.Helper()
 	client, server := net.Pipe()
 	defer func() { _ = server.Close() }()
 	// Before the client starts: a pipe whose other side is closed accepts no
 	// deadline.
 	require.NoError(t, server.SetDeadline(time.Now().Add(10*time.Second)))
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		defer func() { _ = client.Close() }()
 		_ = tls.Client(client, config).Handshake()
 	}()
-	header := make([]byte, 5)
-	_, err := io.ReadFull(server, header)
-	if errors.Is(err, io.EOF) {
-		return nil
+	recording := &helloRecordingConn{Conn: server}
+	var (
+		curves []tls.CurveID
+		got    bool
+	)
+	err := tls.Server(recording, &tls.Config{
+		GetConfigForClient: func(info *tls.ClientHelloInfo) (*tls.Config, error) {
+			curves, got = slices.Clone(info.SupportedCurves), true
+			return nil, errors.New("ClientHello read")
+		},
+	}).Handshake()
+	require.Error(t, err)
+	_ = server.Close()
+	<-done
+	if !got {
+		require.Zero(t, recording.read.Len(), "crypto/tls read no ClientHello in the bytes of the client")
+		return nil, nil
 	}
-	require.NoError(t, err)
-	body := make([]byte, binary.BigEndian.Uint16(header[3:5]))
-	_, err = io.ReadFull(server, body)
-	require.NoError(t, err)
-	return append(header, body...)
+	return recording.read.Bytes(), curves
 }
 
 // envFlag returns the value of a boolean environment variable, and false if
@@ -993,21 +1080,6 @@ func withBuildGODEBUG(env string) string {
 		}
 	}
 	return settings
-}
-
-// hybridSupport returns the hybrid_support field of the PQ-TLS line for a Go
-// release and a GODEBUG value: "yes" when crypto/tls offers the hybrid group
-// X25519MLKEM768 by default; "no:go_release" for a release before it
-// (goReleaseOffersHybrid); "no:tlsmlkem_disabled" when tlsmlkem=0 turns the
-// hybrid groups off.
-func hybridSupport(goVersion, godebug string) string {
-	if !goReleaseOffersHybrid(goVersion) {
-		return "no:go_release"
-	}
-	if godebugValue(godebug, "tlsmlkem") == "0" {
-		return "no:tlsmlkem_disabled"
-	}
-	return "yes"
 }
 
 // godebugValue returns the value of a key in a GODEBUG value, or "" when the
@@ -1182,30 +1254,44 @@ func TestTLSKeyExchangeLogFields(t *testing.T) {
 		}
 	})
 	t.Run("keyShareGroups", func(t *testing.T) {
-		// Lists whose key shares are the same in each Go release. FIPS 140-3
-		// mode and GODEBUG settings, such as tlsmlkem=0 and tlskex, remove
-		// groups from some lists: a list that crypto/tls does not send or does
-		// not offer as it is given is skipped.
+		// Lists whose key shares are the same in each Go release from Go 1.26.0
+		// to Go 1.27.5. FIPS 140-3 mode and GODEBUG settings, such as tlsmlkem=0,
+		// tlssecpmlkem=0 and tlskex, remove groups from some lists: a list that
+		// crypto/tls does not send, or does not offer as it is given, is
+		// skipped. The skip decisions come from a crypto/tls server
+		// (plainClientHello), and the expected key shares from this table, not
+		// from the code under test. Each of these settings keeps at least one
+		// list: a lone hybrid group (tlskex=pq), a hybrid group with a second
+		// one, and classical groups with no X25519 (FIPS 140-3 mode with
+		// tlsmlkem=0).
+		ran := 0
 		for _, tt := range []struct {
 			curves, shares []tls.CurveID
 		}{
 			{[]tls.CurveID{tls.CurveP256}, []tls.CurveID{tls.CurveP256}},
 			{[]tls.CurveID{tls.X25519, tls.CurveP256}, []tls.CurveID{tls.X25519}},
 			{[]tls.CurveID{tls.X25519MLKEM768, tls.X25519}, []tls.CurveID{tls.X25519MLKEM768, tls.X25519}},
+			{[]tls.CurveID{tls.X25519MLKEM768}, []tls.CurveID{tls.X25519MLKEM768}},
+			{[]tls.CurveID{tls.X25519MLKEM768, tls.SecP384r1MLKEM1024}, []tls.CurveID{tls.X25519MLKEM768}},
+			{[]tls.CurveID{tls.SecP256r1MLKEM768, tls.CurveP256}, []tls.CurveID{tls.SecP256r1MLKEM768, tls.CurveP256}},
+			{[]tls.CurveID{tls.CurveP384, tls.CurveP521}, []tls.CurveID{tls.CurveP384}},
 		} {
 			config := &tls.Config{ServerName: "localhost", CurvePreferences: tt.curves}
-			hello := plainClientHello(t, config)
+			hello, offered := plainClientHello(t, config)
 			if hello == nil {
 				t.Logf("skip %v: crypto/tls sends no ClientHello", tt.curves)
 				continue
 			}
-			hellos := recordClientHellos(t, stopWithAlert, plainDial(config))
-			require.Len(t, hellos, 1)
-			if !slices.Equal(tt.curves, hellos[0].SupportedCurves) {
-				t.Logf("skip %v: crypto/tls offers %v", tt.curves, hellos[0].SupportedCurves)
+			if !slices.Equal(tt.curves, offered) {
+				t.Logf("skip %v: crypto/tls offers %v", tt.curves, offered)
 				continue
 			}
+			ran++
+			// crypto/tls sends a ClientHello of this size in one record.
+			require.Len(t, hello, 5+int(binary.BigEndian.Uint16(hello[3:5])), "records of the ClientHello")
 			// recordClientHellos gives all the key shares, not the offered groups.
+			hellos := recordClientHellos(t, stopWithAlert, plainDial(config))
+			require.Len(t, hellos, 1)
 			require.Equal(t, tt.shares, hellos[0].KeyShares, "%v", tt.curves)
 			groups, err := keyShareGroups(hello)
 			require.NoError(t, err)
@@ -1228,6 +1314,7 @@ func TestTLSKeyExchangeLogFields(t *testing.T) {
 			_, err = keyShareGroups(append([]byte{22, 3, 1, byte(len(half) >> 8), byte(len(half))}, half...))
 			require.Error(t, err)
 		}
+		require.NotZero(t, ran, "no list of key exchange groups ran")
 		invalid := [][]byte{
 			nil,
 			{22, 3, 1, 0, 9},    // a record that the data does not hold
@@ -1235,7 +1322,7 @@ func TestTLSKeyExchangeLogFields(t *testing.T) {
 		}
 		// A client that offers only TLS 1.2 sends no key_share extension.
 		// GODEBUG settings, such as tlskex=pq, can allow no TLS 1.2 group.
-		if tls12 := plainClientHello(t, &tls.Config{ServerName: "localhost", MaxVersion: tls.VersionTLS12}); tls12 == nil {
+		if tls12, _ := plainClientHello(t, &tls.Config{ServerName: "localhost", MaxVersion: tls.VersionTLS12}); tls12 == nil {
 			t.Logf("skip TLS 1.2: crypto/tls sends no ClientHello")
 		} else {
 			groups, err := keyShareGroups(tls12)
@@ -1254,24 +1341,27 @@ func TestTLSKeyExchangeLogFields(t *testing.T) {
 	})
 	t.Run("hybridSupport", func(t *testing.T) {
 		for _, tt := range []struct {
-			goVersion, godebug, want string
+			goVersion, want string
 		}{
-			{"go1.26.12", "", "yes"},
-			{"go1.24", "", "yes"},
-			{"go1.27.5", "tlskex=pq", "yes"},
-			{"devel go1.28-0123abcd Mon Jan 4 00:00:00 2027 +0000", "", "yes"},
-			{"go1.23.12", "", "no:go_release"},
-			{"go1.23.12", "tlsmlkem=1", "no:go_release"},
-			{"go1.26.12", "tlsmlkem=1", "yes"},
-			{"go1.26.12", "x509sha1=1,tlsmlkem=0", "no:tlsmlkem_disabled"},
-			{"go1.26.12", "tlsmlkem=0,tlsmlkem=1", "yes"},
-			{"go1.26.12", "tlsmlkem=1,tlsmlkem=0", "no:tlsmlkem_disabled"},
-			{"go1.26.12", "tlsmlkem", "yes"},
+			{"go1.21.0", "no:go_before_1.24"},
+			{"go1.23.12", "no:go_before_1.24"},
+			{"go1.24", "yes"},
+			{"go1.24.0", "yes"},
+			{"go1.26.11", "yes"},
+			{"go1.26.12", "yes"},
+			{"go1.27.5", "yes"},
+			{"go1.28rc1", "yes"},
+			// A development build, and no version.
+			{"devel go1.27-0123456789 Mon Dec 14 2026", unknownGoRelease},
+			{"", unknownGoRelease},
 		} {
-			require.Equal(t, tt.want, hybridSupport(tt.goVersion, tt.godebug), "%s %s", tt.goVersion, tt.godebug)
+			require.Equal(t, tt.want, hybridSupport(tt.goVersion), tt.goVersion)
 		}
-		// The table of the Go release that runs the test.
-		require.True(t, goReleaseOffersHybrid(runtime.Version()), runtime.Version())
+		// hybridSupport takes the last row that a release reaches, so the rows
+		// must be in release order.
+		require.True(t, slices.IsSortedFunc(goHybridSupport, func(a, b struct{ since, support string }) int {
+			return version.Compare(a.since, b.since)
+		}), "rows of goHybridSupport")
 	})
 	t.Run("environValue", func(t *testing.T) {
 		environ := []byte("PATH=/bin\x00XGODEBUG=a=1\x00GODEBUG=tlsmlkem=0\x00GODEBUG=tlsmlkem=1\x00EMPTY=\x00")
@@ -1316,7 +1406,7 @@ func TestTLSKeyExchangeLogFields(t *testing.T) {
 		// settings from outside the process.
 		want := externalGODEBUG()
 		t.Setenv("GODEBUG", os.Getenv("GODEBUG")+",tlsmlkem=0")
-		require.Equal(t, "no:tlsmlkem_disabled", hybridSupport(runtime.Version(), godebugSettings()))
+		require.Equal(t, "0", godebugValue(godebugSettings(), "tlsmlkem"))
 		require.Equal(t, want, externalGODEBUG())
 		for _, hello := range recordClientHellos(t, stopWithAlert, plainDial(&tls.Config{ServerName: "localhost"})) {
 			require.NotContains(t, hello.SupportedCurves, tls.X25519MLKEM768)
