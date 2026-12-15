@@ -18,6 +18,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"reflect"
 	"regexp"
 	"runtime"
 	"runtime/debug"
@@ -193,13 +194,49 @@ func TestTLSKeyExchange(t *testing.T) {
 		t.Fatalf("key exchange group is %s with hybrid_support=%s: update goReleaseOffersHybrid", group, hybrid)
 	}
 	// The offer of a plain crypto/tls client with the same configuration, from
-	// a local listener, must agree with hybridSupport.
+	// a local listener, must agree with hybridSupport, and Dial must send the
+	// same ClientHello with this configuration: Dial could change the offer
+	// only for some server names.
 	reference := recordClientHellos(t, stopWithAlert, plainDial(r.TLS))
-	require.Len(t, reference, 1)
+	if len(reference) != 1 {
+		t.Fatalf("a plain crypto/tls client made %d connections, want 1", len(reference))
+	}
+	offered := recordClientHellos(t, stopWithAlert, func(ctx context.Context, addr string) {
+		local, err := Dial(ctx, Options{Address: addr, TLS: r.TLS.Clone(), DialTimeout: 10 * time.Second})
+		if err == nil {
+			_ = local.Close()
+		}
+	})
+	requireSameClientHellos(t, reference, offered, "ClientHellos of Dial with the TLS configuration of the remote server")
 	if len(r.TLS.CurvePreferences) == 0 {
 		requireDefaultGroups(t, reference[0])
 	}
 	requireStartGODEBUG(t, r.TLS, reference)
+}
+
+// requireSameClientHellos checks that two lists of ClientHellos are equal.
+// The message of a failure shows the lists with no server name, because the
+// server name can be the host of the remote server.
+func requireSameClientHellos(t *testing.T, want, got []clientHello, msg string, args ...any) {
+	t.Helper()
+	if reflect.DeepEqual(want, got) {
+		return
+	}
+	redact := func(hellos []clientHello) []clientHello {
+		hellos = slices.Clone(hellos)
+		for i := range hellos {
+			if hellos[i].ServerName != "" {
+				hellos[i].ServerName = "<redacted>"
+			}
+		}
+		return hellos
+	}
+	sameNames := len(want) == len(got)
+	for i := 0; sameNames && i < len(want); i++ {
+		sameNames = want[i].ServerName == got[i].ServerName
+	}
+	t.Fatalf("%s: got %+v, want %+v (the same server names: %t)",
+		fmt.Sprintf(msg, args...), redact(got), redact(want), sameNames)
 }
 
 // TestTLSOfferedGroups checks that the ClientHello of Dial has the server
@@ -261,7 +298,7 @@ func TestTLSOfferedGroups(t *testing.T) {
 					timeout = 500 * time.Millisecond
 				}
 				hellos := recordClientHellos(t, stop, dial(timeout))
-				require.Equal(t, want, hellos, "ClientHellos of the connections of Dial when the listener stops with %s", stop)
+				requireSameClientHellos(t, want, hellos, "ClientHellos of the connections of Dial when the listener stops with %s", stop)
 				if stop == stopWithAlert {
 					got = hellos
 				}
@@ -343,29 +380,30 @@ func TestTLSOfferedGroups(t *testing.T) {
 
 // TestTLSSelectedGroups checks that Dial goes on with the TLS connection for
 // each key exchange group and TLS version that a server can select from the
-// default offer of crypto/tls: the hybrid group X25519MLKEM768, the classical
-// fallback X25519, P-256 after a HelloRetryRequest (no default key share is
-// P-256), and TLS 1.2. A local TLS server completes the handshake with one
-// group, and the client must then send the hello of the native protocol over
-// the connection. TestTLSOfferedGroups stops each handshake after the
+// default offer of crypto/tls: each group of the offer with TLS 1.3 (a group
+// with no key share after a HelloRetryRequest), and P-256 with TLS 1.2. A
+// local TLS server completes the handshake with one group, and the client
+// must then send the hello of the native protocol over the connection. TestTLSOfferedGroups stops each handshake after the
 // ClientHello, so it cannot show a client that drops a connection after the
 // handshake. The test needs no ClickHouse server.
 func TestTLSSelectedGroups(t *testing.T) {
 	cert, roots := localTLSCertificate(t)
 	offer := recordClientHellos(t, stopWithAlert, plainDial(&tls.Config{ServerName: "localhost"}))
 	require.Len(t, offer, 1)
-	for _, tt := range []struct {
+	require.NotEmpty(t, offer[0].SupportedCurves, "default key exchange groups")
+	type selection struct {
 		name    string
 		group   tls.CurveID
 		version uint16
-	}{
-		{"X25519MLKEM768", tls.X25519MLKEM768, tls.VersionTLS13},
-		{"X25519", tls.X25519, tls.VersionTLS13},
-		{"CurveP256", tls.CurveP256, tls.VersionTLS13},
-		{"TLS12", tls.CurveP256, tls.VersionTLS12},
-	} {
+	}
+	var selections []selection
+	for _, group := range offer[0].SupportedCurves {
+		selections = append(selections, selection{group.String(), group, tls.VersionTLS13})
+	}
+	selections = append(selections, selection{"TLS12", tls.CurveP256, tls.VersionTLS12})
+	for _, tt := range selections {
 		t.Run(tt.name, func(t *testing.T) {
-			// FIPS 140-3 mode and GODEBUG settings remove groups from the offer.
+			// FIPS 140-3 mode and GODEBUG settings can remove TLS 1.2 or P-256.
 			if !slices.Contains(offer[0].SupportedCurves, tt.group) || !slices.Contains(offer[0].SupportedVersions, tt.version) {
 				t.Skipf("crypto/tls does not offer %s with %s by default", tt.group, tlsVersionName(tt.version))
 			}
@@ -483,7 +521,7 @@ func requireStartGODEBUG(t *testing.T, config *tls.Config, hellos []clientHello)
 		now, nowSet, env, set)
 	t.Setenv("GODEBUG", env)
 	start := recordClientHellos(t, stopWithAlert, plainDial(config))
-	require.Equal(t, start, hellos, "ClientHello of a plain crypto/tls client with the GODEBUG settings of the process start")
+	requireSameClientHellos(t, hellos, start, "ClientHello of a plain crypto/tls client with the GODEBUG settings of the process start")
 }
 
 // requireDefaultGroups checks a ClientHello of a TLS configuration with no
@@ -529,6 +567,8 @@ type clientHello struct {
 	CipherSuites      []uint16
 	SignatureSchemes  []tls.SignatureScheme
 	SupportedVersions []uint16
+	// Extensions are the types of the extensions, sorted.
+	Extensions []uint16
 }
 
 // helloRecordingConn keeps the bytes that the server reads, so that the listener
@@ -562,16 +602,17 @@ const (
 	stopWithClose                             // closes the connection with no alert
 	stopWithReset                             // resets the TCP connection, as a middlebox can do with a large ClientHello
 	stopWithStall                             // sends nothing until the client closes the connection
+	stopWithHTTP                              // answers with an HTTP response, which is not TLS, and closes the connection
 )
 
 // helloStops are all the ways in which the listener stops a handshake.
 var helloStops = []helloStop{
 	stopWithAlert, stopWithHandshakeFailure, stopWithProtocolVersion, stopWithIllegalParameter,
-	stopWithClose, stopWithReset, stopWithStall,
+	stopWithClose, stopWithReset, stopWithStall, stopWithHTTP,
 }
 
 func (s helloStop) String() string {
-	return [...]string{"internal_error", "handshake_failure", "protocol_version", "illegal_parameter", "close", "reset", "stall"}[s]
+	return [...]string{"internal_error", "handshake_failure", "protocol_version", "illegal_parameter", "close", "reset", "stall", "http"}[s]
 }
 
 // stopAlerts are the descriptions of the fatal alerts that the listener sends
@@ -622,6 +663,7 @@ func recordClientHellos(t *testing.T, stop helloStop, dial func(ctx context.Cont
 				CipherSuites:      slices.Clone(info.CipherSuites),
 				SignatureSchemes:  slices.Clone(info.SignatureSchemes),
 				SupportedVersions: slices.Clone(info.SupportedVersions),
+				Extensions:        slices.Sorted(slices.Values(info.Extensions)),
 			})
 			mu.Unlock()
 			// For an alert of the listener, the alert of crypto/tls for the
@@ -640,6 +682,9 @@ func recordClientHellos(t *testing.T, stop helloStop, dial func(ctx context.Cont
 			case stopWithStall:
 				// Until the client closes the connection, or the deadline.
 				_, _ = conn.Conn.Read(make([]byte, 1))
+			case stopWithHTTP:
+				_, _ = conn.Write([]byte("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"))
+				_ = conn.Close()
 			}
 			return nil, errors.New("ClientHello recorded")
 		},
@@ -673,7 +718,11 @@ func recordClientHellos(t *testing.T, stop helloStop, dial func(ctx context.Cont
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	dial(ctx, ln.Addr().String())
+	// A DNS name, so that a client with no server name in its TLS
+	// configuration takes it from the address, as for a Cloud host.
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	require.NoError(t, err)
+	dial(ctx, net.JoinHostPort("localhost", port))
 	// A client can close a connection before the listener accepts it, for
 	// example a TLS client that sends no ClientHello. The listener accepts the
 	// connections in their order, so a last connection of the test, which sends
@@ -1179,22 +1228,26 @@ func TestTLSKeyExchangeLogFields(t *testing.T) {
 			_, err = keyShareGroups(append([]byte{22, 3, 1, byte(len(half) >> 8), byte(len(half))}, half...))
 			require.Error(t, err)
 		}
-		// A client that offers only TLS 1.2 sends no key_share extension.
-		tls12 := plainClientHello(t, &tls.Config{ServerName: "localhost", MaxVersion: tls.VersionTLS12})
-		require.NotNil(t, tls12)
-		groups, err := keyShareGroups(tls12)
-		require.NoError(t, err)
-		require.Empty(t, groups)
-		// The same ClientHello with a handshake length longer than its body.
-		long := slices.Clone(tls12)
-		n := int(long[6])<<16 | int(long[7])<<8 | int(long[8]) + 10
-		long[6], long[7], long[8] = byte(n>>16), byte(n>>8), byte(n)
-		for _, data := range [][]byte{
+		invalid := [][]byte{
 			nil,
 			{22, 3, 1, 0, 9},    // a record that the data does not hold
 			{22, 3, 1, 0, 1, 2}, // not a ClientHello
-			long,
-		} {
+		}
+		// A client that offers only TLS 1.2 sends no key_share extension.
+		// GODEBUG settings, such as tlskex=pq, can allow no TLS 1.2 group.
+		if tls12 := plainClientHello(t, &tls.Config{ServerName: "localhost", MaxVersion: tls.VersionTLS12}); tls12 == nil {
+			t.Logf("skip TLS 1.2: crypto/tls sends no ClientHello")
+		} else {
+			groups, err := keyShareGroups(tls12)
+			require.NoError(t, err)
+			require.Empty(t, groups)
+			// The same ClientHello with a handshake length longer than its body.
+			long := slices.Clone(tls12)
+			n := int(long[6])<<16 | int(long[7])<<8 | int(long[8]) + 10
+			long[6], long[7], long[8] = byte(n>>16), byte(n>>8), byte(n)
+			invalid = append(invalid, long)
+		}
+		for _, data := range invalid {
 			_, err := keyShareGroups(data)
 			require.Error(t, err, "%v", data)
 		}
