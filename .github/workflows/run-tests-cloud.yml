@@ -13,11 +13,11 @@ name: Tests cloud
 #   CH_GO_CLOUD_HOST      service hostname, e.g. abc123.us-east-2.aws.clickhouse.cloud
 #   CH_GO_CLOUD_PASSWORD  password of the `default` user
 #
-# Optional repository variable:
-#   CH_EXPECT_HYBRID_KEX  1: the "TLS key exchange" step fails unless the TLS
-#                         handshake uses a hybrid post-quantum key exchange,
-#                         such as X25519MLKEM768. Set it only when the service
-#                         is known to offer it.
+# The "TLS key exchange" step fails unless the TLS handshake with the service
+# uses TLS 1.3 and a hybrid post-quantum key exchange, such as X25519MLKEM768.
+# A service that the rollout of the hybrid key exchange in ClickHouse Cloud did
+# not reach yet makes the step fail. The rollout is per connection, so the
+# result can change from one run to the next.
 
 # Each job sets the permissions that it needs.
 permissions: {}
@@ -125,13 +125,13 @@ jobs:
           GOTOOLCHAIN: "local"
         run: go test -count=1 -race -timeout 30m ./...
 
-      # Logs the TLS version and the key exchange group of a connection to the
-      # service (the PQ-TLS line), also when the tests fail. -v shows the log
-      # also when the test passes. The other tests run without -v, because
-      # their logs are large and show details of the service. The step turns
-      # the test on, so a run with no PQ-TLS line (the test was renamed,
-      # skipped, or not matched by -run) fails, also with no
-      # CH_EXPECT_HYBRID_KEX.
+      # Checks the TLS version and the key exchange group of a connection to
+      # the service, and logs them (the PQ-TLS line), also when the tests fail.
+      # -v shows the log also when the test passes. The other tests run without
+      # -v, because their logs are large and show details of the service. The
+      # step also fails when the test did not pass, or when its log does not
+      # have exactly one PQ-TLS line, with TLS 1.3 and a hybrid group (a
+      # renamed or skipped test, or a -run pattern that matches nothing).
       - name: TLS key exchange
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
         env:
@@ -139,14 +139,20 @@ jobs:
           CH_USER: default
           CH_PASSWORD: ${{ secrets.CH_GO_CLOUD_PASSWORD }}
           CH_TLS: "true"
-          CH_EXPECT_TLS13: "1"
-          CH_EXPECT_HYBRID_KEX: ${{ vars.CH_EXPECT_HYBRID_KEX }}
+          CH_TEST_TLS_KEY_EXCHANGE: "1"
           GOTOOLCHAIN: "local"
         run: |
           log="$RUNNER_TEMP/tls-key-exchange.log"
           go test -count=1 -v -run '^TestTLSKeyExchange$' . | tee "$log"
-          if ! grep -q 'PQ-TLS protocol=native ' "$log"; then
-            echo "::error::TestTLSKeyExchange logged no PQ-TLS line."
+          if ! grep -q -- '--- PASS: TestTLSKeyExchange (' "$log"; then
+            echo "::error::TestTLSKeyExchange did not pass."
+            exit 1
+          fi
+          lines=$(grep -o -- 'PQ-TLS protocol=.*' "$log" || true)
+          hybrid=' tls=TLSv1\.3 group=(X25519MLKEM768|SecP256r1MLKEM768|SecP384r1MLKEM1024) hybrid_support=yes '
+          if [ "$(printf '%s\n' "$lines" | grep -c -- 'PQ-TLS')" -ne 1 ] ||
+            ! printf '%s\n' "$lines" | grep -Eq -- "$hybrid"; then
+            echo "::error::TestTLSKeyExchange did not log one PQ-TLS line with TLS 1.3 and a hybrid key exchange."
             exit 1
           fi
 
