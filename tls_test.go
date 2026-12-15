@@ -498,7 +498,7 @@ func TestTLSOfferedGroups(t *testing.T) {
 		}
 		cert, roots := localTLSCertificate(t, "localhost")
 		ln, err := dialTLSServer(t, cert, after[0].SupportedCurves[0], tls.VersionTLS13, func(ctx context.Context, addr string) (*Client, error) {
-			return Dial(ctx, Options{Address: addr, TLS: &tls.Config{ServerName: "localhost", RootCAs: roots}})
+			return Dial(ctx, Options{Address: addr, TLS: &tls.Config{ServerName: "localhost", RootCAs: roots}, DialTimeout: 10 * time.Second})
 		})
 		require.NoError(t, ln.Close())
 		require.NoError(t, err, "Dial with %s", after[0].SupportedCurves[0])
@@ -559,7 +559,7 @@ func TestTLSOfferedGroups(t *testing.T) {
 				if ignoreProc {
 					env = append(env, envIgnoreProcEnviron+"=1")
 				}
-				cmd := exec.Command(os.Args[0], "-test.run=^TestTLSOfferedGroups$", "-test.count=1", "-test.v")
+				cmd := testBinary(t, "-test.run=^TestTLSOfferedGroups$", "-test.count=1", "-test.v")
 				cmd.Env = env
 				out, err := cmd.CombinedOutput()
 				desc := fmt.Sprintf("GODEBUG %q (set: %t, ignore /proc: %t)", godebug, start.set, ignoreProc)
@@ -620,6 +620,11 @@ func TestTLSSelectedGroups(t *testing.T) {
 	otherHost, _ := localTLSCertificate(t, "other.example")
 	roots.AddCert(otherHost.Leaf)
 	startEnv, startSet := os.LookupEnv("GODEBUG")
+	if os.Getenv(envSelectedGroupsChild) != "" {
+		if hello, _ := plainClientHello(t, &tls.Config{ServerName: "localhost", CurvePreferences: []tls.CurveID{tls.CurveP256}}); hello == nil {
+			t.Log(noP256GroupMessage)
+		}
+	}
 	targets := []struct {
 		name       string
 		host       string
@@ -632,6 +637,9 @@ func TestTLSSelectedGroups(t *testing.T) {
 		// A list of the user: a client that keeps only the group of a
 		// handshake fails the next selection.
 		{"UserList", "", &tls.Config{ServerName: "localhost", RootCAs: roots, CurvePreferences: []tls.CurveID{tls.CurveP256, tls.X25519MLKEM768, tls.X25519}}, false},
+		// Only 256-bit classical groups: GODEBUG tlskex=no256ecc allows none of
+		// them (UserGODEBUG).
+		{"UserList256", "", &tls.Config{ServerName: "localhost", RootCAs: roots, CurvePreferences: []tls.CurveID{tls.CurveP256, tls.X25519}}, false},
 		{"CloudHostUserListUserDialer", cloudHostExample, &tls.Config{ServerName: cloudHostExample, MinVersion: tls.VersionTLS12, RootCAs: roots, CurvePreferences: []tls.CurveID{tls.CurveP256, tls.X25519MLKEM768, tls.X25519}}, true},
 	}
 	var clients []*Client
@@ -984,8 +992,10 @@ func TestTLSSelectedGroups(t *testing.T) {
 	// The skip of a configuration that crypto/tls sends no ClientHello for
 	// runs only with GODEBUG settings that a process gets at its start. The
 	// test runs again in a new process of the test binary with tlskex=no256ecc
-	// and tlsmlkem=0, which allow no group of the user lists of the targets
-	// with Go 1.26.12, and keep groups for the other targets.
+	// and tlsmlkem=0, which allow no group of the 256-bit classical list of
+	// UserList256 (and on Go 1.26.12 of the other user lists), and keep groups
+	// for the other targets. Where crypto/tls knows tlskex (Go 1.26.12, 1.27.5
+	// and later), the process must skip a target.
 	t.Run("UserGODEBUG", func(t *testing.T) {
 		if os.Getenv(envSelectedGroupsChild) != "" {
 			t.Skip("in the new process")
@@ -1002,13 +1012,40 @@ func TestTLSSelectedGroups(t *testing.T) {
 			}
 			return false
 		})
-		cmd := exec.Command(os.Args[0], "-test.run=^TestTLSSelectedGroups$", "-test.count=1", "-test.v")
+		cmd := testBinary(t, "-test.run=^TestTLSSelectedGroups$", "-test.count=1", "-test.v")
 		cmd.Env = append(env, "GODEBUG="+godebug, envSelectedGroupsChild+"=1")
 		out, err := cmd.CombinedOutput()
 		require.NoError(t, err, "GODEBUG %q:\n%s", godebug, out)
 		require.Contains(t, string(out), "--- PASS: TestTLSSelectedGroups (", "GODEBUG %q", godebug)
-		t.Logf("GODEBUG %q: %d targets skipped", godebug, strings.Count(string(out), "crypto/tls sends no ClientHello for ["))
+		skipped := strings.Count(string(out), "crypto/tls sends no ClientHello for [")
+		t.Logf("GODEBUG %q: %d targets skipped", godebug, skipped)
+		if strings.Contains(string(out), noP256GroupMessage) {
+			require.Positive(t, skipped, "targets that the new process skipped with GODEBUG %q:\n%s", godebug, out)
+		} else {
+			t.Logf("crypto/tls of %s does not know GODEBUG tlskex: the new process skips no target", runtime.Version())
+		}
 	})
+}
+
+// noP256GroupMessage is what the new process of
+// TestTLSSelectedGroups/UserGODEBUG logs when its GODEBUG settings allow no
+// group of the list [P-256].
+const noP256GroupMessage = "the GODEBUG settings of this process allow no group of [CurveP256]"
+
+// testBinary returns a command that runs the test binary again with args. Its
+// -test.timeout, and the context that ends it, come before the deadline of
+// the test, so that a new process that does not end gives its own message
+// and its output.
+func testBinary(t *testing.T, args ...string) *exec.Cmd {
+	t.Helper()
+	timeout := 5 * time.Minute
+	if deadline, ok := t.Deadline(); ok {
+		remaining := time.Until(deadline)
+		timeout = max(remaining-min(remaining/10, 30*time.Second), time.Second)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout+5*time.Second)
+	t.Cleanup(cancel)
+	return exec.CommandContext(ctx, os.Args[0], append(args, "-test.timeout="+timeout.String())...)
 }
 
 // verifyCallback names the verify callback of the TLS configuration that
