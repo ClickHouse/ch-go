@@ -385,8 +385,12 @@ func TestTLSOfferedGroups(t *testing.T) {
 			NextProtos:   []string{"clickhouse"},
 			CipherSuites: []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256},
 		}},
-		// Settings of the user that change no ClientHello and are not the
-		// defaults, so that a client that resets them changes a field.
+		// Settings of the user that are not the defaults: a session cache (it
+		// adds the session ticket extensions to the ClientHello) and
+		// renegotiation (it changes no ClientHello), so that a client that
+		// resets them in the configuration of the caller fails. A client that
+		// resets renegotiation only in a copy passes: no test server
+		// renegotiates.
 		{"UserSessionCache", "", &tls.Config{
 			ServerName:         "localhost",
 			ClientSessionCache: tls.NewLRUClientSessionCache(4),
@@ -1032,10 +1036,11 @@ func TestTLSSelectedGroups(t *testing.T) {
 // group of the list [P-256].
 const noP256GroupMessage = "the GODEBUG settings of this process allow no group of [CurveP256]"
 
-// testBinary returns a command that runs the test binary again with args. Its
-// -test.timeout, and the context that ends it, come before the deadline of
-// the test, so that a new process that does not end gives its own message
-// and its output.
+// testBinary returns a command that runs the test binary again with args.
+// Its -test.timeout comes before the deadline of the test (with more than
+// about a second left), so that a new process that does not end gives its own
+// message and its output. The context ends the process 5 seconds after that,
+// if it is still running.
 func testBinary(t *testing.T, args ...string) *exec.Cmd {
 	t.Helper()
 	timeout := 5 * time.Minute
