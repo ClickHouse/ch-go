@@ -194,15 +194,17 @@ func TestTLSKeyExchange(t *testing.T) {
 }
 
 // TestTLSOfferedGroups checks that the ClientHello of Dial offers the key
-// exchange groups, the key shares, the cipher suites and the TLS versions of
-// its TLS configuration, as a plain crypto/tls client with that configuration does:
-// the defaults of crypto/tls, with the hybrid group X25519MLKEM768 and X25519
-// (requireDefaultGroups), the lists and the minimum TLS version that the user
-// sets, and the GODEBUG settings of the user. Dial must make one TLS
-// connection, also when the server closes the connection after the
+// exchange groups, the key shares, the cipher suites, the signature schemes
+// and the TLS versions of its TLS configuration, as a plain crypto/tls client
+// with that configuration does: the defaults of crypto/tls, with the hybrid
+// group X25519MLKEM768 and X25519 (requireDefaultGroups), the lists and the
+// minimum TLS version that the user sets or leaves at zero, and the GODEBUG
+// settings of the user. Dial must make one TLS connection, also when the
+// server sends the alert handshake_failure or closes the connection after the
 // ClientHello, and no other connection. The negotiated group of
-// TestTLSKeyExchange cannot show what the client offers. The test needs no server: a local listener records the
-// ClientHello of each TLS connection and stops the handshake.
+// TestTLSKeyExchange cannot show what the client offers. The test needs no
+// server: a local listener records the ClientHello of each TLS connection and
+// stops the handshake.
 func TestTLSOfferedGroups(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
@@ -213,6 +215,7 @@ func TestTLSOfferedGroups(t *testing.T) {
 		{"User", []tls.CurveID{tls.CurveP256, tls.X25519MLKEM768}, tls.VersionTLS12},
 		{"UserClassical", []tls.CurveID{tls.CurveP256}, tls.VersionTLS12},
 		{"TLS13", nil, tls.VersionTLS13},
+		{"ZeroConfig", nil, 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			config := &tls.Config{
@@ -227,42 +230,61 @@ func TestTLSOfferedGroups(t *testing.T) {
 				}
 			}
 			got := recordClientHellos(t, stopWithAlert, dial)
+			failed := recordClientHellos(t, stopWithHandshakeFailure, dial)
 			closed := recordClientHellos(t, stopWithClose, dial)
 			want := recordClientHellos(t, stopWithAlert, plainDial(config))
 			require.Len(t, want, 1, "connections of a plain crypto/tls client")
 			require.Equal(t, want, got, "ClientHellos of the connections of Dial")
+			require.Equal(t, want, failed, "ClientHellos of the connections of Dial when the server sends the alert handshake_failure")
 			require.Equal(t, want, closed, "ClientHellos of the connections of Dial when the server closes the connection")
-			if want[0].NoClientHello {
+			switch {
+			case tt.curves == nil:
+				requireDefaultGroups(t, got[0])
+			case want[0].NoClientHello:
 				// GODEBUG settings of the user, such as tlskex=pq, can allow no
 				// group of the list: crypto/tls then sends no ClientHello.
 				t.Logf("crypto/tls sends no ClientHello for %v", tt.curves)
-			} else {
+			}
+			if !want[0].NoClientHello {
 				require.NotEmpty(t, want[0].KeyShares)
-				if tt.curves == nil {
-					requireDefaultGroups(t, got[0])
-				}
 			}
 			requireStartGODEBUG(t, config, want)
 		})
 	}
 	// The test runs again in new processes of the test binary, each with a
-	// GODEBUG value at its start: none, and settings of a user that change the
-	// default groups. Then requireStartGODEBUG and requireDefaultGroups check
-	// them, also on a system with no /proc/self/environ (envStartGODEBUG).
+	// GODEBUG variable at its start: no variable, an empty one, and settings of
+	// a user that change the default groups. Then requireStartGODEBUG and
+	// requireDefaultGroups check them, also on a system with no
+	// /proc/self/environ (envStartGODEBUG).
 	t.Run("UserGODEBUG", func(t *testing.T) {
 		if os.Getenv(envOfferedGroupsChild) != "" {
 			t.Skip("in the new process")
 		}
 		// tlskex=pq allows only the hybrid groups (Go 1.26.12 and later).
-		for _, godebug := range []string{"", "tlsmlkem=0", "tlssecpmlkem=0", "tlskex=pq"} {
+		for _, start := range []struct {
+			godebug string
+			set     bool
+		}{
+			{"", false},
+			{"", true},
+			{"tlsmlkem=0", true},
+			{"tlssecpmlkem=0", true},
+			{"tlskex=pq", true},
+		} {
 			env := slices.DeleteFunc(os.Environ(), func(entry string) bool {
 				return strings.HasPrefix(entry, "GODEBUG=") || strings.HasPrefix(entry, envStartGODEBUG+"=")
 			})
+			env = append(env, envOfferedGroupsChild+"=1")
+			if start.set {
+				env = append(env, "GODEBUG="+start.godebug, envStartGODEBUG+"=set:"+start.godebug)
+			} else {
+				env = append(env, envStartGODEBUG+"=unset")
+			}
 			cmd := exec.Command(os.Args[0], "-test.run=^TestTLSOfferedGroups$", "-test.count=1", "-test.v")
-			cmd.Env = append(env, "GODEBUG="+godebug, envStartGODEBUG+"="+godebug, envOfferedGroupsChild+"=1")
+			cmd.Env = env
 			out, err := cmd.CombinedOutput()
-			require.NoError(t, err, "GODEBUG %q:\n%s", godebug, out)
-			require.Contains(t, string(out), "--- PASS: TestTLSOfferedGroups/Default", "GODEBUG %q", godebug)
+			require.NoError(t, err, "GODEBUG %q (set: %t):\n%s", start.godebug, start.set, out)
+			require.Contains(t, string(out), "--- PASS: TestTLSOfferedGroups/Default", "GODEBUG %q (set: %t)", start.godebug, start.set)
 		}
 	})
 }
@@ -278,21 +300,27 @@ func plainDial(config *tls.Config) func(ctx context.Context, addr string) {
 	}
 }
 
-// requireStartGODEBUG checks that a plain crypto/tls client with config sends
-// hellos, its ClientHellos with the GODEBUG settings of the process now (none
-// when crypto/tls allows no group of config), also with the GODEBUG settings
-// that the process got at its start. Code in the
-// process, also in a package that ch imports, can change GODEBUG with
-// os.Setenv, and crypto/tls then changes the offer of each client of the
-// process, also of a plain client: a comparison with a plain client cannot
-// show it. The check sets GODEBUG for the rest of the test, so call it last.
-// With no start value (startGODEBUG), it does nothing.
+// requireStartGODEBUG checks that the GODEBUG variable of the process is the
+// one that the process got at its start, and that a plain crypto/tls client
+// with config sends hellos, its ClientHellos with the GODEBUG settings of the
+// process now (none when crypto/tls allows no group of config), also with the
+// GODEBUG settings of the start. Code in the process, also in a package that ch
+// imports, can change GODEBUG with os.Setenv, and crypto/tls then changes the
+// offer of each client of the process, also of a plain client: a comparison
+// with a plain client cannot show it. Some GODEBUG settings, such as the x509
+// ones, change no ClientHello, so the check compares the variable too. The
+// check sets GODEBUG for the rest of the test, so call it last. With no start
+// value (startGODEBUG), it does nothing.
 func requireStartGODEBUG(t *testing.T, config *tls.Config, hellos []clientHello) {
 	t.Helper()
-	env, ok := startGODEBUG()
+	env, set, ok := startGODEBUG()
 	if !ok {
 		return
 	}
+	now, nowSet := os.LookupEnv("GODEBUG")
+	require.True(t, now == env && nowSet == set,
+		"GODEBUG is %q (set: %t), but it was %q (set: %t) at the start of the process: code in the process changed it",
+		now, nowSet, env, set)
 	t.Setenv("GODEBUG", env)
 	start := recordClientHellos(t, stopWithAlert, plainDial(config))
 	require.Equal(t, start, hellos, "ClientHello of a plain crypto/tls client with the GODEBUG settings of the process start")
@@ -304,11 +332,14 @@ func requireStartGODEBUG(t *testing.T, config *tls.Config, hellos []clientHello)
 // X25519MLKEM768 with its key share; for "no", no hybrid group. When crypto/tls
 // does not do what the table of goReleaseOffersHybrid says, the message says
 // to update the table. It also requires X25519, except in FIPS 140-3 mode and
-// with a GODEBUG tlskex setting, which remove classical groups. A comparison
-// with a plain client in the same process does not show a change of GODEBUG
-// in the process, because the plain client changes too.
+// with a GODEBUG tlskex setting, which remove classical groups, and it fails a
+// ClientHello with no groups, which would pass the check for "no". A
+// comparison with a plain client in the same process does not show a change
+// of GODEBUG in the process, because the plain client changes too.
 func requireDefaultGroups(t *testing.T, hello clientHello) {
 	t.Helper()
+	require.False(t, hello.NoClientHello, "crypto/tls sends no ClientHello with its default key exchange groups")
+	require.NotEmpty(t, hello.SupportedCurves, "default key exchange groups")
 	godebug := externalGODEBUG()
 	support := hybridSupport(runtime.Version(), godebug)
 	if support == "yes" {
@@ -334,6 +365,7 @@ type clientHello struct {
 	SupportedCurves   []tls.CurveID
 	KeyShares         []tls.CurveID
 	CipherSuites      []uint16
+	SignatureSchemes  []tls.SignatureScheme
 	SupportedVersions []uint16
 }
 
@@ -360,9 +392,14 @@ var lastConnectionMarker = []byte("ch-go")
 type helloStop int
 
 const (
-	stopWithAlert helloStop = iota // sends a TLS alert
-	stopWithClose                  // closes the connection with no alert
+	stopWithAlert            helloStop = iota // sends the alert internal_error
+	stopWithHandshakeFailure                  // sends the alert handshake_failure, as a server with no common group
+	stopWithClose                             // closes the connection with no alert
 )
+
+// handshakeFailureAlert is a TLS record with the fatal alert handshake_failure
+// (RFC 8446, section 6).
+var handshakeFailureAlert = []byte{21, 3, 3, 0, 2, 2, 40}
 
 // recordClientHellos calls dial with the address of a local TLS listener, and
 // returns the ClientHello of each connection to it. The listener stops each
@@ -395,9 +432,16 @@ func recordClientHellos(t *testing.T, stop helloStop, dial func(ctx context.Cont
 				SupportedCurves:   slices.Clone(info.SupportedCurves),
 				KeyShares:         keyShares,
 				CipherSuites:      slices.Clone(info.CipherSuites),
+				SignatureSchemes:  slices.Clone(info.SignatureSchemes),
 				SupportedVersions: slices.Clone(info.SupportedVersions),
 			})
-			if stop == stopWithClose {
+			switch stop {
+			case stopWithHandshakeFailure:
+				// The alert of crypto/tls for the error below then goes to a
+				// closed connection.
+				_, _ = conn.Conn.Write(handshakeFailureAlert)
+				_ = conn.Close()
+			case stopWithClose:
 				_ = conn.Close()
 			}
 			return nil, errors.New("ClientHello recorded")
@@ -635,7 +679,7 @@ func godebugSettings() string {
 // Linux, the value at the start comes from /proc/self/environ, which
 // os.Setenv does not change. On other systems, it is the current value.
 func externalGODEBUG() string {
-	env, ok := startGODEBUG()
+	env, _, ok := startGODEBUG()
 	if !ok {
 		return godebugSettings()
 	}
@@ -643,25 +687,45 @@ func externalGODEBUG() string {
 }
 
 // startGODEBUG returns the GODEBUG environment variable at the start of the
-// process, from /proc/self/environ, or else from envStartGODEBUG. ok is false
-// when neither is there.
-func startGODEBUG() (env string, ok bool) {
+// process, from /proc/self/environ, or else from envStartGODEBUG
+// (parseStartGODEBUG). set is false when the process started with no GODEBUG
+// variable. ok is false when neither source is there.
+func startGODEBUG() (env string, set, ok bool) {
 	if environ, err := os.ReadFile("/proc/self/environ"); err == nil {
-		return environValue(environ, "GODEBUG"), true
+		env, set = environValue(environ, "GODEBUG")
+		return env, set, true
 	}
-	return os.LookupEnv(envStartGODEBUG)
+	v, found := os.LookupEnv(envStartGODEBUG)
+	if !found {
+		return "", false, false
+	}
+	return parseStartGODEBUG(v)
+}
+
+// parseStartGODEBUG reads a value of envStartGODEBUG: "unset" for a process
+// that started with no GODEBUG variable, or "set:" and the value of the
+// variable. ok is false for any other value.
+func parseStartGODEBUG(v string) (env string, set, ok bool) {
+	if v == "unset" {
+		return "", false, true
+	}
+	if env, ok := strings.CutPrefix(v, "set:"); ok {
+		return env, true, true
+	}
+	return "", false, false
 }
 
 // environValue returns the value of the first entry of name in an
 // environment block with entries that end with a NUL byte, as in
-// /proc/self/environ. The Go runtime also uses the first entry.
-func environValue(environ []byte, name string) string {
+// /proc/self/environ, and whether there is such an entry. The Go runtime also
+// uses the first entry.
+func environValue(environ []byte, name string) (value string, ok bool) {
 	for _, entry := range strings.Split(string(environ), "\x00") {
 		if value, ok := strings.CutPrefix(entry, name+"="); ok {
-			return value
+			return value, true
 		}
 	}
-	return ""
+	return "", false
 }
 
 // withBuildGODEBUG returns the defaults of the build of the test binary (from
@@ -942,14 +1006,42 @@ func TestTLSKeyExchangeLogFields(t *testing.T) {
 		require.True(t, goReleaseOffersHybrid(runtime.Version()), runtime.Version())
 	})
 	t.Run("environValue", func(t *testing.T) {
-		environ := []byte("PATH=/bin\x00XGODEBUG=a=1\x00GODEBUG=tlsmlkem=0\x00GODEBUG=tlsmlkem=1\x00")
-		require.Equal(t, "tlsmlkem=0", environValue(environ, "GODEBUG"))
-		require.Equal(t, "/bin", environValue(environ, "PATH"))
-		require.Empty(t, environValue(environ, "HOME"))
-		require.Empty(t, environValue(nil, "GODEBUG"))
+		environ := []byte("PATH=/bin\x00XGODEBUG=a=1\x00GODEBUG=tlsmlkem=0\x00GODEBUG=tlsmlkem=1\x00EMPTY=\x00")
+		for _, tt := range []struct {
+			environ []byte
+			name    string
+			want    string
+			wantOK  bool
+		}{
+			{environ, "GODEBUG", "tlsmlkem=0", true},
+			{environ, "PATH", "/bin", true},
+			{environ, "EMPTY", "", true},
+			{environ, "HOME", "", false},
+			{nil, "GODEBUG", "", false},
+		} {
+			value, ok := environValue(tt.environ, tt.name)
+			require.Equal(t, tt.want, value, tt.name)
+			require.Equal(t, tt.wantOK, ok, tt.name)
+		}
+	})
+	t.Run("parseStartGODEBUG", func(t *testing.T) {
+		for _, tt := range []struct {
+			v, env  string
+			set, ok bool
+		}{
+			{"unset", "", false, true},
+			{"set:", "", true, true},
+			{"set:tlsmlkem=0,tlskex=pq", "tlsmlkem=0,tlskex=pq", true, true},
+			{"set:unset", "unset", true, true},
+			{"", "", false, false},
+			{"tlsmlkem=0", "", false, false},
+		} {
+			env, set, ok := parseStartGODEBUG(tt.v)
+			require.Equal(t, []any{tt.env, tt.set, tt.ok}, []any{env, set, ok}, tt.v)
+		}
 	})
 	t.Run("externalGODEBUG", func(t *testing.T) {
-		if _, ok := startGODEBUG(); !ok {
+		if _, _, ok := startGODEBUG(); !ok {
 			t.Skip("no GODEBUG value of the process start")
 		}
 		// A change of GODEBUG in the process changes crypto/tls, but not the
