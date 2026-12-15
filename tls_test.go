@@ -385,6 +385,13 @@ func TestTLSOfferedGroups(t *testing.T) {
 			NextProtos:   []string{"clickhouse"},
 			CipherSuites: []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256},
 		}},
+		// Settings of the user that change no ClientHello and are not the
+		// defaults, so that a client that resets them changes a field.
+		{"UserSessionCache", "", &tls.Config{
+			ServerName:         "localhost",
+			ClientSessionCache: tls.NewLRUClientSessionCache(4),
+			Renegotiation:      tls.RenegotiateOnceAsClient,
+		}},
 		// With no server name, the dialer takes it from the address.
 		{"ZeroConfig", "", &tls.Config{}},
 		{"ZeroConfigCloudHost", cloudHostExample, &tls.Config{}},
