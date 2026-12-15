@@ -128,9 +128,10 @@ jobs:
       # Logs the TLS version and the key exchange group of a connection to the
       # service (the PQ-TLS line), also when the tests fail. -v shows the log
       # also when the test passes. The other tests run without -v, because
-      # their logs are large and show details of the service. A run with no
-      # PQ-TLS line (the test was renamed, skipped, or not matched by -run)
-      # gives a warning, and fails when CH_EXPECT_HYBRID_KEX is set.
+      # their logs are large and show details of the service. The step turns
+      # the test on, so a run with no PQ-TLS line (the test was renamed,
+      # skipped, or not matched by -run) fails, also with no
+      # CH_EXPECT_HYBRID_KEX.
       - name: TLS key exchange
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
         env:
@@ -145,14 +146,8 @@ jobs:
           log="$RUNNER_TEMP/tls-key-exchange.log"
           go test -count=1 -v -run '^TestTLSKeyExchange$' . | tee "$log"
           if ! grep -q 'PQ-TLS protocol=native ' "$log"; then
-            # The true values of strconv.ParseBool, as in the test.
-            case "$CH_EXPECT_HYBRID_KEX" in
-              1 | t | T | true | TRUE | True)
-                echo "::error::TestTLSKeyExchange logged no PQ-TLS line."
-                exit 1
-                ;;
-            esac
-            echo "::warning::TestTLSKeyExchange logged no PQ-TLS line."
+            echo "::error::TestTLSKeyExchange logged no PQ-TLS line."
+            exit 1
           fi
 
   remove-label:
