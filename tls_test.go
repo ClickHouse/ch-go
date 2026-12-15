@@ -568,9 +568,11 @@ func TestTLSOfferedGroups(t *testing.T) {
 // configuration does not trust must fail the dial: Dial could change the
 // configuration or GODEBUG after a handshake, for example to the group that
 // the server selected. Each dial must call the verify callbacks of the
-// configuration once, and the first and the last selection of each target
-// wait for a connection that starts later. The test needs no ClickHouse
-// server.
+// configuration once, and Dial must fail with the error of a callback that
+// rejects the server. The listener of each selection stays open until the
+// end of its target: after the last selection, the test waits for a
+// connection that the client starts later, after any of the selections. The
+// test needs no ClickHouse server.
 func TestTLSSelectedGroups(t *testing.T) {
 	cert, roots := localTLSCertificate(t, "localhost", cloudHostExample)
 	untrusted, _ := localTLSCertificate(t, "localhost", cloudHostExample)
@@ -616,16 +618,39 @@ func TestTLSSelectedGroups(t *testing.T) {
 		t.Run(target.name, func(t *testing.T) {
 			// Each dial must call the verify callbacks of the configuration once:
 			// a client that drops them, for example in a copy of the
-			// configuration, fails.
+			// configuration, fails. With reject set to a callback, that callback
+			// rejects the server: a client that calls the callbacks but drops
+			// their error fails too.
 			var verifyPeer, verifyConnection atomic.Int32
+			var reject atomic.Value // the verifyCallback that rejects the server
+			reject.Store(rejectNone)
 			target.config.VerifyPeerCertificate = func([][]byte, [][]*x509.Certificate) error {
 				verifyPeer.Add(1)
+				if reject.Load() == rejectPeerCertificate {
+					return errVerifyPeerCertificate
+				}
 				return nil
 			}
 			target.config.VerifyConnection = func(tls.ConnectionState) error {
 				verifyConnection.Add(1)
+				if reject.Load() == rejectConnection {
+					return errVerifyConnection
+				}
 				return nil
 			}
+			// The listener of each selection stays open until the end of the
+			// target, so that a connection that the client starts later, after
+			// any selection, waits in its queue.
+			type selectionListener struct {
+				name string
+				ln   net.Listener
+			}
+			var listeners []selectionListener
+			defer func() {
+				for _, l := range listeners {
+					_ = l.ln.Close()
+				}
+			}()
 			fields := tlsConfigFields(target.config)
 			// The groups and TLS versions come from what a plain crypto/tls
 			// client offers with the configuration: GODEBUG settings, such as
@@ -652,80 +677,101 @@ func TestTLSSelectedGroups(t *testing.T) {
 			} else {
 				t.Logf("crypto/tls does not offer TLS 1.2")
 			}
-			for i, tt := range selections {
-				t.Run(tt.name, func(t *testing.T) {
-					ln, err := net.Listen("tcp", "127.0.0.1:0")
-					require.NoError(t, err)
-					defer func() { _ = ln.Close() }()
-					type result struct {
-						state tls.ConnectionState
-						err   error
-					}
-					done := make(chan result, 1)
-					go func() {
-						conn, err := ln.Accept()
-						if err != nil {
-							done <- result{err: err}
-							return
+			// While the selections run, the default resolver gives 127.0.0.1 for
+			// each host name, so that a connection that the default dialer of Dial
+			// starts later by the host name reaches the listener of its selection.
+			// With a dialer of the user, Dial must resolve the name with that dialer.
+			withLoopbackResolver(target.host != "" && !target.userDialer, func() {
+				for _, tt := range selections {
+					t.Run(tt.name, func(t *testing.T) {
+						ln, err := net.Listen("tcp", "127.0.0.1:0")
+						require.NoError(t, err)
+						listeners = append(listeners, selectionListener{tt.name, ln})
+						type result struct {
+							state tls.ConnectionState
+							err   error
 						}
-						defer func() { _ = conn.Close() }()
-						_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
-						server := tls.Server(conn, &tls.Config{
-							Certificates:     []tls.Certificate{cert},
-							CurvePreferences: []tls.CurveID{tt.group},
-							MinVersion:       tt.version,
-							MaxVersion:       tt.version,
-						})
-						if err := server.Handshake(); err != nil {
-							done <- result{err: errors.Wrap(err, "TLS handshake")}
-							return
+						done := make(chan result, 1)
+						go func() {
+							conn, err := ln.Accept()
+							if err != nil {
+								done <- result{err: err}
+								return
+							}
+							defer func() { _ = conn.Close() }()
+							_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+							server := tls.Server(conn, &tls.Config{
+								Certificates:     []tls.Certificate{cert},
+								CurvePreferences: []tls.CurveID{tt.group},
+								MinVersion:       tt.version,
+								MaxVersion:       tt.version,
+							})
+							if err := server.Handshake(); err != nil {
+								done <- result{err: errors.Wrap(err, "TLS handshake")}
+								return
+							}
+							done <- result{state: server.ConnectionState(), err: serveNativePing(server)}
+						}()
+						ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+						defer cancel()
+						peerCalls, connectionCalls := verifyPeer.Load(), verifyConnection.Load()
+						client, dialErr := dial(ctx, ln.Addr().String())
+						var pingErr error
+						if dialErr == nil {
+							clients = append(clients, client)
+							pingErr = client.Ping(ctx)
+						} else {
+							// A dial that fails before it connects: the server gets no
+							// connection, and the error of Dial says why.
+							_ = ln.Close()
 						}
-						done <- result{state: server.ConnectionState(), err: serveNativePing(server)}
-					}()
-					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-					defer cancel()
-					peerCalls, connectionCalls := verifyPeer.Load(), verifyConnection.Load()
-					client, dialErr := dial(ctx, ln.Addr().String())
-					var pingErr error
-					if dialErr == nil {
-						clients = append(clients, client)
-						pingErr = client.Ping(ctx)
-					} else {
-						// A dial that fails before it connects: the server gets no
-						// connection, and the error of Dial says why.
-						_ = ln.Close()
-					}
-					var r result
-					select {
-					case r = <-done:
-					case <-ctx.Done():
-						t.Fatalf("the server got no connection (Dial: %v)", dialErr)
-					}
-					require.NoError(t, dialErr, "Dial with %s and %s (server: %v)", tt.group, tlsVersionName(tt.version), r.err)
-					require.NoError(t, pingErr, "Ping with %s and %s (server: %v)", tt.group, tlsVersionName(tt.version), r.err)
-					require.NoError(t, r.err, "server")
-					require.Equal(t, tt.group, r.state.CurveID, "key exchange group")
-					require.Equal(t, tt.version, r.state.Version, "TLS version")
-					require.Equal(t, []int32{1, 1}, []int32{verifyPeer.Load() - peerCalls, verifyConnection.Load() - connectionCalls},
-						"calls of VerifyPeerCertificate and VerifyConnection of the TLS configuration in the dial")
-					if i == 0 || i == len(selections)-1 {
-						// The first and the last selection of each target (by
-						// default a hybrid group, and a classical group with TLS 1.2)
-						// also wait for a connection that the client starts later, in
-						// the background. The default resolver
-						// gives 127.0.0.1 for each host name meanwhile, also for a
-						// client that does not use the dialer of the user.
-						require.NoError(t, ln.(*net.TCPListener).SetDeadline(time.Now().Add(lateConnectionWindow)))
-						var second net.Conn
-						withLoopbackResolver(target.host != "", func() {
-							second, _ = ln.Accept()
-						})
-						if second != nil {
-							_ = second.Close()
-							t.Fatal("the client made a second connection after the ping")
+						var r result
+						select {
+						case r = <-done:
+						case <-ctx.Done():
+							t.Fatalf("the server got no connection (Dial: %v)", dialErr)
 						}
-					}
-				})
+						require.NoError(t, dialErr, "Dial with %s and %s (server: %v)", tt.group, tlsVersionName(tt.version), r.err)
+						require.NoError(t, pingErr, "Ping with %s and %s (server: %v)", tt.group, tlsVersionName(tt.version), r.err)
+						require.NoError(t, r.err, "server")
+						require.Equal(t, tt.group, r.state.CurveID, "key exchange group")
+						require.Equal(t, tt.version, r.state.Version, "TLS version")
+						require.Equal(t, []int32{1, 1}, []int32{verifyPeer.Load() - peerCalls, verifyConnection.Load() - connectionCalls},
+							"calls of VerifyPeerCertificate and VerifyConnection of the TLS configuration in the dial")
+					})
+				}
+			})
+			// A connection that the client starts later, after the ping of any
+			// selection (for example only after a classical TLS 1.3 handshake),
+			// waits in the queue of the listener of that selection: each selection
+			// had at least lateConnectionWindow since its ping. The default
+			// resolver gives 127.0.0.1 for each host name meanwhile, also for a
+			// client that does not use the dialer of the user.
+			withLoopbackResolver(target.host != "", func() {
+				time.Sleep(lateConnectionWindow)
+			})
+			for _, l := range listeners {
+				require.NoError(t, l.ln.(*net.TCPListener).SetDeadline(time.Now().Add(10*time.Millisecond)))
+				if late, err := l.ln.Accept(); err == nil {
+					_ = late.Close()
+					t.Fatalf("the client made a connection after the ping of the selection %s", l.name)
+				}
+			}
+			// Dial must fail with the error of a verify callback that rejects the
+			// server, after a handshake with a certificate that the configuration
+			// trusts. The server answers the native handshake and a ping, so that a
+			// client that drops the error of the callback connects.
+			for _, rc := range []struct {
+				callback verifyCallback
+				want     error
+			}{
+				{rejectPeerCertificate, errVerifyPeerCertificate},
+				{rejectConnection, errVerifyConnection},
+			} {
+				reject.Store(rc.callback)
+				dialErr := dialTLSServer(t, cert, dial)
+				reject.Store(rejectNone)
+				require.ErrorIs(t, dialErr, rc.want, "Dial with a %s callback that rejects the server", rc.callback)
 			}
 			// The dials kept the TLS configuration that they got and GODEBUG,
 			// also while their clients are open.
@@ -739,28 +785,57 @@ func TestTLSSelectedGroups(t *testing.T) {
 				"ClientHellos of Dial after the dials")
 			requireStartGODEBUG(t, target.config, target.host, plain)
 			// The configuration still trusts only its roots.
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
-			require.NoError(t, err)
-			defer func() { _ = ln.Close() }()
-			go func() {
-				conn, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				defer func() { _ = conn.Close() }()
-				_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
-				_ = tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{untrusted}}).Handshake()
-			}()
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			client, dialErr := dial(ctx, ln.Addr().String())
-			if dialErr == nil {
-				_ = client.Close()
-			}
 			var verifyErr *tls.CertificateVerificationError
-			require.ErrorAs(t, dialErr, &verifyErr, "Dial to a server with a certificate that the TLS configuration does not trust")
+			require.ErrorAs(t, dialTLSServer(t, untrusted, dial), &verifyErr,
+				"Dial to a server with a certificate that the TLS configuration does not trust")
 		})
 	}
+}
+
+// verifyCallback names the verify callback of the TLS configuration that
+// rejects the server in TestTLSSelectedGroups.
+type verifyCallback string
+
+const (
+	rejectNone            verifyCallback = ""
+	rejectPeerCertificate verifyCallback = "VerifyPeerCertificate"
+	rejectConnection      verifyCallback = "VerifyConnection"
+)
+
+// The errors of the verify callbacks when they reject the server.
+var (
+	errVerifyPeerCertificate = errors.New("VerifyPeerCertificate of the test rejects the server")
+	errVerifyConnection      = errors.New("VerifyConnection of the test rejects the server")
+)
+
+// dialTLSServer calls dial to a local TLS server with cert and the defaults
+// of crypto/tls, which answers the native handshake and a ping after the TLS
+// handshake (serveNativePing). It closes the client and returns the error of
+// the dial.
+func dialTLSServer(t *testing.T, cert tls.Certificate, dial func(ctx context.Context, addr string) (*Client, error)) error {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = ln.Close() }()
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+		server := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{cert}})
+		if server.Handshake() == nil {
+			_ = serveNativePing(server)
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client, err := dial(ctx, ln.Addr().String())
+	if err == nil {
+		_ = client.Close()
+	}
+	return err
 }
 
 // serveNativePing answers the native handshake and one ping of a client of
