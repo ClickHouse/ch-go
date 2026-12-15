@@ -59,9 +59,9 @@ func defaultModeAccepts(state tls.ConnectionState, defaultKeyShares []tls.CurveI
 		(state.HelloRetryRequest && state.CurveID != 0)
 }
 
-// cloudHostName matches a ClickHouse Cloud host name, for example in the
-// names of a certificate.
-var cloudHostName = regexp.MustCompile(`(?i)[a-z0-9*.-]+\.(clickhouse\.cloud|clickhouse-staging\.com)`)
+// dottedName matches a name with a dot, for example a DNS name of a
+// certificate (also with a wildcard), an IPv4 address or a version.
+var dottedName = regexp.MustCompile(`[0-9A-Za-z_*-]+(?:\.[0-9A-Za-z_*-]+)+`)
 
 // ipAddress matches an IP address with a port, as in the error of a
 // connection: an IPv4 address, or an IPv6 address in brackets. A version such
@@ -88,8 +88,8 @@ var ipAddress = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}:\d+|\[[0-9A-Fa-f:.
 //
 // The test logs one PQ-TLS line for each TLS connection, with the same keys
 // as the tests of the other ClickHouse clients. No message of the test names
-// the host, the user or the password, the error of a connection does not
-// show its IP address, and a server error shows only its code.
+// the host, the user, the password or another name with a dot (a certificate
+// name, an IP address), and a server error shows only its code.
 func TestTLSKeyExchange(t *testing.T) {
 	expectTLS13 := envFlag(t, envExpectTLS13)
 	strict := envFlag(t, envExpectHybridKEX)
@@ -200,6 +200,9 @@ func TestTLSKeyExchange(t *testing.T) {
 		}
 	})
 	require.Len(t, defaultHellos, 1)
+	if len(r.TLS.CurvePreferences) == 0 {
+		requireDefaultGroups(t, defaultHellos[0])
+	}
 	defaultKeyShares := defaultHellos[0].KeyShares
 	require.NotEmpty(t, defaultKeyShares)
 	if !defaultModeAccepts(state, defaultKeyShares) {
@@ -211,10 +214,11 @@ func TestTLSKeyExchange(t *testing.T) {
 // TestTLSOfferedGroups checks that the ClientHello of Dial offers the key
 // exchange groups, the key shares and the TLS versions of its TLS
 // configuration, as a plain crypto/tls client with that configuration does:
-// the defaults of crypto/tls, with the hybrid group X25519MLKEM768, and a list
-// that the user sets. The negotiated group of TestTLSKeyExchange cannot show
-// what the client offers. The test needs no server: a local listener records
-// the ClientHello of each TLS connection and stops the handshake.
+// the defaults of crypto/tls, with the hybrid group X25519MLKEM768 and X25519
+// (requireDefaultGroups), and a list that the user sets. The negotiated group
+// of TestTLSKeyExchange cannot show what the client offers. The test needs no
+// server: a local listener records the ClientHello of each TLS connection and
+// stops the handshake.
 func TestTLSOfferedGroups(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
@@ -245,11 +249,28 @@ func TestTLSOfferedGroups(t *testing.T) {
 			require.NotEmpty(t, want[0].KeyShares)
 			require.Len(t, got, 1, "number of TLS connections of Dial")
 			require.Equal(t, want[0], got[0], "ClientHello of Dial")
-			if tt.curves == nil && hybridSupport(godebugSettings()) == "yes" {
-				require.Contains(t, got[0].SupportedCurves, tls.X25519MLKEM768)
-				require.Contains(t, got[0].KeyShares, tls.X25519MLKEM768)
+			if tt.curves == nil {
+				requireDefaultGroups(t, got[0])
 			}
 		})
+	}
+}
+
+// requireDefaultGroups checks that a ClientHello of a TLS configuration with
+// no CurvePreferences offers the groups that crypto/tls offers by default:
+// X25519, except in FIPS 140-3 mode, and the hybrid group X25519MLKEM768 with
+// its key share, unless GODEBUG tlsmlkem=0 comes from outside the process
+// (externalGODEBUG). A comparison with a plain client in the same process
+// does not show a change of GODEBUG in the process, because the plain client
+// changes too.
+func requireDefaultGroups(t *testing.T, hello clientHello) {
+	t.Helper()
+	if !fips140.Enabled() {
+		require.Contains(t, hello.SupportedCurves, tls.X25519, "default key exchange groups")
+	}
+	if hybridSupport(externalGODEBUG()) == "yes" {
+		require.Contains(t, hello.SupportedCurves, tls.X25519MLKEM768, "default key exchange groups")
+		require.Contains(t, hello.KeyShares, tls.X25519MLKEM768, "default key shares")
 	}
 }
 
@@ -464,11 +485,13 @@ func describeConnectionError(err error, host, user, password string) string {
 	return redactConnectionError(err.Error(), host, user, password)
 }
 
-// redactConnectionError removes the host, the user, the password, the names
-// of ClickHouse Cloud hosts and the IP addresses of connections from the
-// message of an error. It removes the host in any letter case and with no
-// trailing dot. It removes the user only as a whole word, because the
-// built-in user default is also a part of other words.
+// redactConnectionError removes the host, the user, the password, the IP
+// addresses of connections with their ports, and every other name with a dot
+// from the message of an error. A name with a dot can be a certificate name
+// or an address of another host, which a removal of known names misses. It
+// removes the host in any letter case and with no trailing dot. It removes
+// the user only as a whole word, because the built-in user default is also a
+// part of other words.
 func redactConnectionError(msg, host, user, password string) string {
 	if name := strings.TrimSuffix(host, "."); name != "" {
 		msg = regexp.MustCompile(`(?i)`+regexp.QuoteMeta(name)).ReplaceAllLiteralString(msg, "<redacted>")
@@ -484,15 +507,47 @@ func redactConnectionError(msg, host, user, password string) string {
 			msg = word.ReplaceAllString(msg, "${1}<redacted>${2}")
 		}
 	}
-	msg = cloudHostName.ReplaceAllString(msg, "<redacted>")
-	return ipAddress.ReplaceAllString(msg, "<redacted>")
+	msg = ipAddress.ReplaceAllString(msg, "<redacted>")
+	return dottedName.ReplaceAllString(msg, "<redacted>")
 }
 
-// godebugSettings returns the GODEBUG settings of the test binary: the
-// defaults of the build (from go.mod and //go:debug lines), then the GODEBUG
-// environment variable, whose settings win.
+// godebugSettings returns the GODEBUG settings of the test binary now: the
+// defaults of the build, then the GODEBUG environment variable.
 func godebugSettings() string {
-	settings := os.Getenv("GODEBUG")
+	return withBuildGODEBUG(os.Getenv("GODEBUG"))
+}
+
+// externalGODEBUG returns the GODEBUG settings that the test binary got from
+// outside the process: the defaults of the build, then the GODEBUG
+// environment variable at the start of the process. Code in the process, also
+// in a package that ch imports, can change the variable with os.Setenv, and
+// crypto/tls then uses the new settings in each client of the process. On
+// Linux, the value at the start comes from /proc/self/environ, which
+// os.Setenv does not change. On other systems, it is the current value.
+func externalGODEBUG() string {
+	environ, err := os.ReadFile("/proc/self/environ")
+	if err != nil {
+		return godebugSettings()
+	}
+	return withBuildGODEBUG(environValue(environ, "GODEBUG"))
+}
+
+// environValue returns the value of the first entry of name in an
+// environment block with entries that end with a NUL byte, as in
+// /proc/self/environ. The Go runtime also uses the first entry.
+func environValue(environ []byte, name string) string {
+	for _, entry := range strings.Split(string(environ), "\x00") {
+		if value, ok := strings.CutPrefix(entry, name+"="); ok {
+			return value
+		}
+	}
+	return ""
+}
+
+// withBuildGODEBUG returns the defaults of the build of the test binary (from
+// go.mod and //go:debug lines), then the settings of env, which win.
+func withBuildGODEBUG(env string) string {
+	settings := env
 	if info, ok := debug.ReadBuildInfo(); ok {
 		for _, s := range info.Settings {
 			if s.Key == "DefaultGODEBUG" && s.Value != "" {
@@ -574,11 +629,11 @@ func TestTLSKeyExchangeLogFields(t *testing.T) {
 			require.Equal(t, tt.want, cloudProviderRegion(tt.host), tt.host)
 		}
 	})
-	t.Run("cloudHostName", func(t *testing.T) {
+	t.Run("dottedName", func(t *testing.T) {
 		require.Equal(t,
-			"x509: certificate is valid for <redacted>, <redacted>, <redacted>, not db.example.com",
-			cloudHostName.ReplaceAllString(
-				"x509: certificate is valid for *.us-east-2.aws.clickhouse.cloud, abc123.us-east-2.aws.ClickHouse.Cloud, abc123.us-west-2.aws.clickhouse-staging.com, not db.example.com",
+			"x509: certificate is valid for <redacted>, <redacted>, <redacted>, <redacted>, <redacted>, not localhost: connection refused... (version <redacted>)",
+			dottedName.ReplaceAllString(
+				"x509: certificate is valid for *.us-east-2.aws.clickhouse.cloud, abc123.us-east-2.aws.ClickHouse.Cloud, abc123.us-west-2.aws.clickhouse-staging.com, db_1.internal.example, 10.0.0.1, not localhost: connection refused... (version 26.11.7.10)",
 				"<redacted>"))
 	})
 	t.Run("ipAddress", func(t *testing.T) {
@@ -617,6 +672,12 @@ func TestTLSKeyExchangeLogFields(t *testing.T) {
 				msg:  "user ci.bot: denied; user ci_bot: denied; database default_db",
 				user: "ci.bot",
 				want: "user <redacted>: denied; user ci_bot: denied; database default_db",
+			},
+			{
+				// Names of other hosts, a certificate and a resolver.
+				msg:  "x509: certificate is valid for *.private.example, db.example.com, not 203.0.113.7; lookup proxy.example on 127.0.0.53:53: no such host",
+				user: "default",
+				want: "x509: certificate is valid for <redacted>, <redacted>, not <redacted>; lookup <redacted> on <redacted>: no such host",
 			},
 		} {
 			require.Equal(t, tt.want, redactConnectionError(tt.msg, "abc123.us-east-2.aws.clickhouse.cloud", tt.user, "pw-secret"), tt.msg)
@@ -746,6 +807,32 @@ func TestTLSKeyExchangeLogFields(t *testing.T) {
 		} {
 			require.Equal(t, tt.want, hybridSupport(tt.godebug), tt.godebug)
 		}
+	})
+	t.Run("environValue", func(t *testing.T) {
+		environ := []byte("PATH=/bin\x00XGODEBUG=a=1\x00GODEBUG=tlsmlkem=0\x00GODEBUG=tlsmlkem=1\x00")
+		require.Equal(t, "tlsmlkem=0", environValue(environ, "GODEBUG"))
+		require.Equal(t, "/bin", environValue(environ, "PATH"))
+		require.Empty(t, environValue(environ, "HOME"))
+		require.Empty(t, environValue(nil, "GODEBUG"))
+	})
+	t.Run("externalGODEBUG", func(t *testing.T) {
+		if _, err := os.Stat("/proc/self/environ"); err != nil {
+			t.Skip("no /proc/self/environ")
+		}
+		// A change of GODEBUG in the process changes crypto/tls, but not the
+		// settings from outside the process.
+		want := externalGODEBUG()
+		t.Setenv("GODEBUG", os.Getenv("GODEBUG")+",tlsmlkem=0")
+		require.Equal(t, "no:tlsmlkem_disabled", hybridSupport(godebugSettings()))
+		require.Equal(t, want, externalGODEBUG())
+		hellos := recordClientHellos(t, func(ctx context.Context, addr string) {
+			c, err := (&tls.Dialer{Config: &tls.Config{ServerName: "localhost"}}).DialContext(ctx, "tcp", addr)
+			if err == nil {
+				_ = c.Close()
+			}
+		})
+		require.Len(t, hellos, 1)
+		require.NotContains(t, hellos[0].SupportedCurves, tls.X25519MLKEM768)
 	})
 	t.Run("tlsVersionName", func(t *testing.T) {
 		require.Equal(t, "TLSv1.3", tlsVersionName(tls.VersionTLS13))
