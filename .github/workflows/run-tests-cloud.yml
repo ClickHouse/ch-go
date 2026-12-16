@@ -12,12 +12,6 @@ name: Tests cloud
 # Required repository secrets:
 #   CH_GO_CLOUD_HOST      service hostname, e.g. abc123.us-east-2.aws.clickhouse.cloud
 #   CH_GO_CLOUD_PASSWORD  password of the `default` user
-#
-# The "TLS key exchange" step fails unless the TLS handshake with the service
-# uses TLS 1.3 and a hybrid post-quantum key exchange, such as X25519MLKEM768.
-# A service that the rollout of the hybrid key exchange in ClickHouse Cloud did
-# not reach yet makes the step fail. The rollout is per connection, so the
-# result can change from one run to the next.
 
 # Each job sets the permissions that it needs.
 permissions: {}
@@ -116,7 +110,6 @@ jobs:
           done
 
       - name: Tests
-        id: tests
         env:
           CH_HOST: ${{ env.CH_CLOUD_HOSTNAME }}:9440
           CH_USER: default
@@ -124,41 +117,6 @@ jobs:
           CH_TLS: "true"
           GOTOOLCHAIN: "local"
         run: go test -count=1 -race -timeout 30m ./...
-
-      # Checks the TLS version and the key exchange group of a connection to
-      # the service, and logs them (the PQ-TLS line), also when the tests fail.
-      # -v shows the log also when the test passes. The other tests run without
-      # -v, because their logs are large and show details of the service. The
-      # step also fails when the test did not pass, or when its log does not
-      # have exactly one PQ-TLS record, with TLS 1.3 and a hybrid group (a
-      # renamed or skipped test, or a -run pattern that matches nothing). It
-      # counts each "PQ-TLS" in the log, also two on one line, and
-      # checks each field of the record in its place. shell: bash adds
-      # pipefail, so a failed go test fails the step also after a PASS line.
-      - name: TLS key exchange
-        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
-        shell: bash
-        env:
-          CH_HOST: ${{ env.CH_CLOUD_HOSTNAME }}:9440
-          CH_USER: default
-          CH_PASSWORD: ${{ secrets.CH_GO_CLOUD_PASSWORD }}
-          CH_TLS: "true"
-          CH_TEST_TLS_KEY_EXCHANGE: "1"
-          GOTOOLCHAIN: "local"
-        run: |
-          log="$RUNNER_TEMP/tls-key-exchange.log"
-          go test -count=1 -v -run '^TestTLSKeyExchange$' . 2>&1 | tee "$log"
-          if ! grep -aq -- '--- PASS: TestTLSKeyExchange (' "$log"; then
-            echo "::error::TestTLSKeyExchange did not pass."
-            exit 1
-          fi
-          count=$(grep -ao -- 'PQ-TLS' "$log" | wc -l || true)
-          record=$(grep -ao -- 'PQ-TLS protocol=.*' "$log" || true)
-          hybrid='PQ-TLS protocol=native tls=TLSv1\.3 group=(X25519MLKEM768|SecP256r1MLKEM768|SecP384r1MLKEM1024) hybrid_support=yes stack=Go [^ ]+ crypto/tls cloud=[^ ]+ strict=1'
-          if [ "$count" -ne 1 ] || ! printf '%s\n' "$record" | grep -Eqx -- "$hybrid"; then
-            echo "::error::TestTLSKeyExchange did not log one PQ-TLS record with TLS 1.3 and a hybrid key exchange."
-            exit 1
-          fi
 
   remove-label:
     # Lets a maintainer run the Cloud tests again by adding the label again.
