@@ -57,6 +57,7 @@ func (c ColDateTime64) Type() ColumnType {
 }
 
 func (c *ColDateTime64) Infer(t ColumnType) error {
+	t = t.trimTrailingCommas()
 	elem := string(t.Elem())
 	if elem == "" {
 		return errors.Errorf("invalid DateTime64: no elements in %q", t)

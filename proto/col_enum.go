@@ -83,6 +83,7 @@ func (e *ColEnum) parse(t ColumnType) error {
 }
 
 func (e *ColEnum) Infer(t ColumnType) error {
+	t = t.trimTrailingCommas()
 	if !strings.HasPrefix(t.Base().String(), "Enum") {
 		return errors.Errorf("invalid base %q to infer enum", t.Base())
 	}
