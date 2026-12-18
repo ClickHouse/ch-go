@@ -13,6 +13,7 @@ import (
 type logInfo struct {
 	Addr  string
 	Ready bool
+	Error string // message of an error log entry
 }
 
 // cut field between start and end, trimming space.
@@ -75,20 +76,31 @@ func parseLog(s string) LogEntry {
 	}
 }
 
+// maxLogLine is the maximum length of a server log line that logProxy parses.
+const maxLogLine = 16 << 20
+
 // logProxy returns io.Writer that can be used as mongo log output.
 //
 // The io.Writer will parse json logs and write them to provided logger.
-// Call context.CancelFunc on mongo exit.
-func logProxy(lg *zap.Logger, f func(info logInfo)) io.Writer {
-	r, w := io.Pipe()
+// Close w after the last write: done is closed when all written logs are
+// processed.
+func logProxy(lg *zap.Logger, f func(info logInfo)) (w io.WriteCloser, done <-chan struct{}) {
+	r, pw := io.Pipe()
 
 	s := bufio.NewScanner(r)
+	s.Buffer(nil, maxLogLine)
 
+	processed := make(chan struct{})
 	go func() {
+		defer close(processed)
+		// Read all output, also after a line that is too long, so that the
+		// server never blocks on its output.
+		defer func() { _, _ = io.Copy(io.Discard, r) }()
 		for s.Scan() {
 			e := parseLog(s.Text())
 
-			if ce := lg.Check(e.Level(), e.Message); ce != nil {
+			// A zap entry above the error level stops the test process.
+			if ce := lg.Check(min(e.Level(), zapcore.ErrorLevel), e.Message); ce != nil {
 				var fields []zap.Field
 				if e.QueryID != "" {
 					fields = append(fields, zap.String("qid", e.QueryID))
@@ -104,6 +116,9 @@ func logProxy(lg *zap.Logger, f func(info logInfo)) io.Writer {
 				ce.Write(fields...)
 			}
 
+			if e.Level() >= zapcore.ErrorLevel {
+				f(logInfo{Error: e.Message})
+			}
 			if strings.Contains(e.Message, "Ready for connections") {
 				f(logInfo{Ready: true})
 			}
@@ -114,7 +129,11 @@ func logProxy(lg *zap.Logger, f func(info logInfo)) io.Writer {
 			elems := strings.Split(e.Message, " ")
 			f(logInfo{Addr: elems[len(elems)-1]})
 		}
+		if err := s.Err(); err != nil {
+			lg.Warn("Read log", zap.Error(err))
+			f(logInfo{Error: "read log: " + err.Error()})
+		}
 	}()
 
-	return w
+	return pw, processed
 }

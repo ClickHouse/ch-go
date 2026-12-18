@@ -10,6 +10,7 @@ import (
 
 	"github.com/cenkalti/backoff/v4"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 
 	"github.com/ClickHouse/ch-go"
 	"github.com/ClickHouse/ch-go/cht"
@@ -99,35 +100,28 @@ func withTableMacros(shard, replica int) cht.Option {
 	return cht.WithMacros(tableMacros(shard, replica))
 }
 
-func TestCluster(t *testing.T) {
-	{
-		ctx := context.Background()
-		server := cht.New(t, cht.WithLog(ztest.NewLogger(t)))
-		client, err := ch.Dial(ctx, ch.Options{Address: server.TCP})
-		require.NoError(t, err)
-		if v := client.ServerInfo(); (v.Major < 22) || (v.Major == 22 && v.Minor < 6) {
-			t.Skip("Skipping (not supported)")
-		}
-	}
+// clusterNodes returns the options of the 3 nodes of a cluster with 5 ports
+// for each node.
+func clusterNodes(t testing.TB, lg *zap.Logger, ports []int) []cht.Option {
 	var (
-		ports = cht.Ports(t, 3*4)
-
 		alphaPort            = ports[0]
 		alphaKeeperPort      = ports[1]
 		alphaInternalPort    = ports[2]
 		alphaInterServerPort = ports[3]
+		alphaHTTPPort        = ports[4]
 
-		betaPort            = ports[4]
-		betaKeeperPort      = ports[5]
-		betaInternalPort    = ports[6]
-		betaInterServerPort = ports[7]
+		betaPort            = ports[5]
+		betaKeeperPort      = ports[6]
+		betaInternalPort    = ports[7]
+		betaInterServerPort = ports[8]
+		betaHTTPPort        = ports[9]
 
-		gammaPort            = ports[8]
-		gammaKeeperPort      = ports[9]
-		gammaInternalPort    = ports[10]
-		gammaInterServerPort = ports[11]
+		gammaPort            = ports[10]
+		gammaKeeperPort      = ports[11]
+		gammaInternalPort    = ports[12]
+		gammaInterServerPort = ports[13]
+		gammaHTTPPort        = ports[14]
 	)
-	t.Parallel()
 	const host = "127.0.0.1"
 	clusters := cht.Clusters{
 		"nexus": cht.Cluster{
@@ -155,7 +149,6 @@ func TestCluster(t *testing.T) {
 	}
 	var (
 		withCluster = cht.WithClusters(clusters)
-		lg          = ztest.NewLogger(t)
 		nodes       = []cht.ZooKeeperNode{
 			{Index: 1, Host: host, Port: alphaKeeperPort},
 			{Index: 2, Host: host, Port: betaKeeperPort},
@@ -182,53 +175,75 @@ func TestCluster(t *testing.T) {
 			DeadSessionCheckPeriodMs:    100,
 			OperationTimeoutMs:          200,
 		}
-		retry = backoff.WithMaxRetries(backoff.NewConstantBackOff(time.Millisecond*20), 20)
 
 		withOptions = cht.With(withCluster, withZooKeeper, withDDL, withInterHost)
-		servers     = cht.Many(t,
-			cht.With(
-				cht.WithKeeper(cht.KeeperConfig{
-					Raft:         raft,
-					ServerID:     1,
-					TCPPort:      alphaKeeperPort,
-					Coordination: coordination,
+	)
+	return []cht.Option{
+		cht.With(
+			cht.WithKeeper(cht.KeeperConfig{
+				Raft:         raft,
+				ServerID:     1,
+				TCPPort:      alphaKeeperPort,
+				Coordination: coordination,
 
-					LogStoragePath:      t.TempDir(),
-					SnapshotStoragePath: t.TempDir(),
-				}),
-				withTableMacros(1, 1),
-				cht.WithInterServerHTTP(alphaInterServerPort),
-				cht.WithTCP(alphaPort), withOptions, cht.WithLog(lg.Named("alpha")),
-			),
-			cht.With(
-				cht.WithKeeper(cht.KeeperConfig{
-					Raft:         raft,
-					ServerID:     2,
-					TCPPort:      betaKeeperPort,
-					Coordination: coordination,
+				LogStoragePath:      t.TempDir(),
+				SnapshotStoragePath: t.TempDir(),
+			}),
+			withTableMacros(1, 1),
+			cht.WithInterServerHTTP(alphaInterServerPort),
+			cht.WithTCP(alphaPort), cht.WithHTTP(alphaHTTPPort), withOptions, cht.WithLog(lg.Named("alpha")),
+		),
+		cht.With(
+			cht.WithKeeper(cht.KeeperConfig{
+				Raft:         raft,
+				ServerID:     2,
+				TCPPort:      betaKeeperPort,
+				Coordination: coordination,
 
-					LogStoragePath:      t.TempDir(),
-					SnapshotStoragePath: t.TempDir(),
-				}),
-				withTableMacros(2, 1),
-				cht.WithInterServerHTTP(betaInterServerPort),
-				cht.WithTCP(betaPort), withOptions, cht.WithLog(lg.Named("beta")),
-			),
-			cht.With(
-				cht.WithKeeper(cht.KeeperConfig{
-					Raft:         raft,
-					ServerID:     3,
-					TCPPort:      gammaKeeperPort,
-					Coordination: coordination,
+				LogStoragePath:      t.TempDir(),
+				SnapshotStoragePath: t.TempDir(),
+			}),
+			withTableMacros(2, 1),
+			cht.WithInterServerHTTP(betaInterServerPort),
+			cht.WithTCP(betaPort), cht.WithHTTP(betaHTTPPort), withOptions, cht.WithLog(lg.Named("beta")),
+		),
+		cht.With(
+			cht.WithKeeper(cht.KeeperConfig{
+				Raft:         raft,
+				ServerID:     3,
+				TCPPort:      gammaKeeperPort,
+				Coordination: coordination,
 
-					LogStoragePath:      t.TempDir(),
-					SnapshotStoragePath: t.TempDir(),
-				}),
-				withTableMacros(3, 1),
-				cht.WithInterServerHTTP(gammaInterServerPort),
-				cht.WithTCP(gammaPort), withOptions, cht.WithLog(lg.Named("gamma")),
-			),
-		)
+				LogStoragePath:      t.TempDir(),
+				SnapshotStoragePath: t.TempDir(),
+			}),
+			withTableMacros(3, 1),
+			cht.WithInterServerHTTP(gammaInterServerPort),
+			cht.WithTCP(gammaPort), cht.WithHTTP(gammaHTTPPort), withOptions, cht.WithLog(lg.Named("gamma")),
+		),
+	}
+}
+
+func TestCluster(t *testing.T) {
+	{
+		ctx := context.Background()
+		server := cht.New(t, cht.WithLog(ztest.NewLogger(t)))
+		client, err := ch.Dial(ctx, ch.Options{Address: server.TCP})
+		require.NoError(t, err)
+		if v := client.ServerInfo(); (v.Major < 22) || (v.Major == 22 && v.Minor < 6) {
+			t.Skip("Skipping (not supported)")
+		}
+	}
+	t.Parallel()
+	var (
+		lg    = ztest.NewLogger(t)
+		retry = backoff.WithMaxRetries(backoff.NewConstantBackOff(time.Millisecond*20), 20)
+
+		// Each node also gets a fixed HTTP port, so that its HTTP listener
+		// cannot take a port of another node.
+		servers = cht.ManyWithPorts(t, 3*5, func(ports []int) []cht.Option {
+			return clusterNodes(t, lg, ports)
+		})
 		alpha = servers[0]
 		beta  = servers[1]
 		gamma = servers[2]
