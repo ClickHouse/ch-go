@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 1 * * *" # daily 01:17 UTC
+  workflow_dispatch:
 
 # Common Go workflows from go faster
 # See https://github.com/go-faster/x
