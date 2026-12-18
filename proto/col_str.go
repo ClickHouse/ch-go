@@ -2,6 +2,7 @@ package proto
 
 import (
 	"encoding/binary"
+	"math"
 
 	"github.com/go-faster/errors"
 )
@@ -144,18 +145,27 @@ func (c *ColStr) DecodeColumn(r *Reader, rows int) error {
 			return errors.Wrapf(err, "row %d: read length", i)
 		}
 
+		if n > math.MaxInt-p.End {
+			return errors.Errorf("row %d: string length %d is too big", i, n)
+		}
+
 		p.Start = p.End
 		p.End += n
 
-		if len(c.Buf) < p.End {
-			var an int
-			if n < 128 {
-				// small size, do batch buffer alloc
-				an = n * (rows - i)
-			} else {
-				an = n
+		if len(c.Buf) < p.End && n >= 128 {
+			// Do not allocate n bytes before they arrive: the length comes from
+			// the stream and can be larger than the data that follows.
+			buf, err := appendRead(r, c.Buf[:p.Start], n)
+			c.Buf = buf
+			if err != nil {
+				return errors.Wrapf(err, "row %d: read full", i)
 			}
-			c.Buf = append(c.Buf, make([]byte, an)...)
+			c.Pos = append(c.Pos, p)
+			continue
+		}
+		if len(c.Buf) < p.End {
+			// Small size, do batch buffer alloc.
+			c.Buf = append(c.Buf, make([]byte, n*(rows-i))...)
 		}
 		if err := r.ReadFull(c.Buf[p.Start:p.End]); err != nil {
 			return errors.Wrapf(err, "row %d: read full", i)
