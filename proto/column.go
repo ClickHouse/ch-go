@@ -265,6 +265,51 @@ type colWrap struct {
 
 func (c colWrap) Type() ColumnType { return c.t }
 
+// The optional interfaces of the wrapped column must be visible on the wrapper,
+// because the client looks for them on the column that it is given: a column
+// that has a state prefix (LowCardinality, JSON), a Prepare step or an Infer
+// step (Enum) cannot be read or written without them.
+//
+// The methods do nothing if the wrapped column does not implement the
+// interface, as in ColNamed.
+var (
+	_ Inferable    = colWrap{}
+	_ Preparable   = colWrap{}
+	_ StateEncoder = colWrap{}
+	_ StateDecoder = colWrap{}
+)
+
+// Infer implements Inferable.
+func (c colWrap) Infer(t ColumnType) error {
+	if v, ok := c.Column.(Inferable); ok {
+		return v.Infer(t)
+	}
+	return nil
+}
+
+// Prepare implements Preparable.
+func (c colWrap) Prepare() error {
+	if v, ok := c.Column.(Preparable); ok {
+		return v.Prepare()
+	}
+	return nil
+}
+
+// EncodeState implements StateEncoder.
+func (c colWrap) EncodeState(b *Buffer) {
+	if v, ok := c.Column.(StateEncoder); ok {
+		v.EncodeState(b)
+	}
+}
+
+// DecodeState implements StateDecoder.
+func (c colWrap) DecodeState(r *Reader) error {
+	if v, ok := c.Column.(StateDecoder); ok {
+		return v.DecodeState(r)
+	}
+	return nil
+}
+
 // Wrap Column with type parameters.
 //
 // So if c type is T, result type will be T(arg0, arg1, ...).
