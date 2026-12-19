@@ -1755,3 +1755,31 @@ func TestQBitWireParity(t *testing.T) {
 		})
 	}
 }
+
+func TestClient_Query_EmptyTuple(t *testing.T) {
+	ctx := context.Background()
+	conn := Conn(t)
+
+	var (
+		n  proto.ColUInt8
+		u  proto.ColUInt8
+		ok bool
+	)
+	require.NoError(t, conn.Do(ctx, Query{
+		Body: "SELECT tuple() AS t, toUInt8(5) AS n, CAST(tuple(tuple(), 7), 'Tuple(Tuple(), UInt8)') AS e FROM numbers(3)",
+		Result: proto.Results{
+			{Name: "t", Data: &proto.ColAuto{Data: proto.ColTuple{}, DataType: "Tuple()"}},
+			{Name: "n", Data: &n},
+			{Name: "e", Data: &proto.ColAuto{Data: proto.ColTuple{proto.ColTuple{}, &u}, DataType: "Tuple(Tuple(), UInt8)"}},
+		},
+		OnResult: func(ctx context.Context, b proto.Block) error {
+			if b.Rows > 0 {
+				ok = true
+			}
+			return nil
+		},
+	}))
+	require.True(t, ok)
+	require.Equal(t, proto.ColUInt8{5, 5, 5}, n)
+	require.Equal(t, proto.ColUInt8{7, 7, 7}, u)
+}
