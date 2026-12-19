@@ -618,6 +618,8 @@ func DialWithBuffer(ctx context.Context, opt Options, buf *proto.Buffer) (c *Cli
 
 	client, err := ConnectWithBuffer(ctx, conn, opt, buf)
 	if err != nil {
+		// The caller gets no client, so Dial must close the connection it opened.
+		_ = conn.Close()
 		return nil, errors.Wrap(err, "connect")
 	}
 
