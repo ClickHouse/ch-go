@@ -84,18 +84,25 @@ func (c ColumnType) Base() ColumnType {
 	return c[:start]
 }
 
-// reduces Decimal(P, ...) to Decimal32/Decimal64/Decimal128/Decimal256
+// reduces Decimal, Decimal(P[, S]) and DecimalN(S) to Decimal32/Decimal64/Decimal128/Decimal256
 // returns c if any errors occur during conversion
 func (c ColumnType) decimalDowncast() ColumnType {
-	if c.Base() != ColumnTypeDecimal {
+	switch base := c.Base(); base {
+	case ColumnTypeDecimal32, ColumnTypeDecimal64, ColumnTypeDecimal128, ColumnTypeDecimal256:
+		return base
+	case ColumnTypeDecimal:
+	default:
 		return c
 	}
-	elem := c.Elem()
-	precStr, _, _ := strings.Cut(string(elem), ",")
-	precStr = strings.TrimSpace(precStr)
-	prec, err := strconv.Atoi(precStr)
-	if err != nil {
-		return c
+	// Decimal is Decimal(10, 0).
+	prec := 10
+	if elem := c.Elem(); elem != "" {
+		precStr, _, _ := strings.Cut(string(elem), ",")
+		var err error
+		prec, err = strconv.Atoi(strings.TrimSpace(precStr))
+		if err != nil {
+			return c
+		}
 	}
 	switch {
 	case prec < 10:
