@@ -142,11 +142,20 @@ func (c ColumnType) Conflicts(b ColumnType) bool {
 	switch cBase {
 	case ColumnTypeArray, ColumnTypeNullable, ColumnTypeLowCardinality:
 		return c.Elem().Conflicts(b.Elem())
-	case ColumnTypeDateTime, ColumnTypeDateTime64:
+	case ColumnTypeDateTime:
+		// DateTime(P) with P > 0 is DateTime64(P) on the wire, 8 bytes per value instead of 4.
+		return c.isDateTime64() != b.isDateTime64()
+	case ColumnTypeDateTime64:
 		// TODO(ernado): improve check
 		return false
 	}
 	return true
+}
+
+// isDateTime64 reports whether c is DateTime(P[, tz]) with P > 0, which the server reads as DateTime64.
+func (c ColumnType) isDateTime64() bool {
+	precision, _, ok := cutDateTimePrecision(string(c.Elem()))
+	return ok && precision > 0
 }
 
 func (c ColumnType) normalizeCommas() ColumnType {
