@@ -80,25 +80,25 @@ func (c *ColArr[T]) Infer(t ColumnType) error {
 	return nil
 }
 
-// RowLen returns i-th row array length.
-func (c ColArr[T]) RowLen(i int) int {
-	var start int
+// RowBounds returns range of i-th row array elements in Data.
+func (c ColArr[T]) RowBounds(i int) (st, end int) {
 	if i > 0 {
-		start = int(c.Offsets[i-1])
+		st = int(c.Offsets[i-1])
 	}
 
-	end := int(c.Offsets[i])
+	return st, int(c.Offsets[i])
+}
 
-	return end - start
+// RowLen returns i-th row array length.
+func (c ColArr[T]) RowLen(i int) int {
+	st, end := c.RowBounds(i)
+
+	return end - st
 }
 
 // RowAppend appends i-th row to target and returns it.
 func (c ColArr[T]) RowAppend(i int, target []T) []T {
-	var start int
-	end := int(c.Offsets[i])
-	if i > 0 {
-		start = int(c.Offsets[i-1])
-	}
+	start, end := c.RowBounds(i)
 	for idx := start; idx < end; idx++ {
 		target = append(target, c.Data.Row(idx))
 	}
@@ -151,6 +151,11 @@ func (c ColArr[T]) WriteColumn(w *Writer) {
 // Append appends new row to column.
 func (c *ColArr[T]) Append(v []T) {
 	c.Data.AppendArr(v)
+	c.EndRow()
+}
+
+// EndRow ends row array with elements appended to Data since previous row.
+func (c *ColArr[T]) EndRow() {
 	c.Offsets = append(c.Offsets, uint64(c.Data.Rows()))
 }
 
@@ -158,7 +163,7 @@ func (c *ColArr[T]) Append(v []T) {
 func (c *ColArr[T]) AppendArr(vs [][]T) {
 	for _, v := range vs {
 		c.Data.AppendArr(v)
-		c.Offsets = append(c.Offsets, uint64(c.Data.Rows()))
+		c.EndRow()
 	}
 }
 
