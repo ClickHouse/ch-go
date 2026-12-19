@@ -159,6 +159,64 @@ func (c ColumnType) normalizeCommas() ColumnType {
 	return ColumnType(strings.Join(elems, sep))
 }
 
+// trimTrailingCommas removes a comma that comes right before a closing
+// parenthesis, like in Enum8('a' = 1,) or Array(Int8, ). The server accepts
+// such type names and drops the comma. Commas in quoted text are kept.
+func (c ColumnType) trimTrailingCommas() ColumnType {
+	v := string(c)
+	if !strings.Contains(v, ",") {
+		return c
+	}
+	var (
+		out   []byte
+		quote byte
+	)
+	for i := 0; i < len(v); i++ {
+		ch := v[i]
+		switch {
+		case quote != 0:
+			if ch == '\\' && i+1 < len(v) {
+				if out != nil {
+					out = append(out, ch, v[i+1])
+				}
+				i++
+				continue
+			}
+			if ch == quote {
+				quote = 0
+			}
+		case ch == '\'' || ch == '"' || ch == '`':
+			quote = ch
+		case ch == ',':
+			j := i + 1
+			for j < len(v) && isTypeSpace(v[j]) {
+				j++
+			}
+			if j < len(v) && v[j] == ')' {
+				if out == nil {
+					out = append(make([]byte, 0, len(v)), v[:i]...)
+				}
+				for len(out) > 0 && isTypeSpace(out[len(out)-1]) {
+					out = out[:len(out)-1]
+				}
+				i = j - 1
+				continue
+			}
+		}
+		if out != nil {
+			out = append(out, ch)
+		}
+	}
+	if out == nil {
+		return c
+	}
+	return ColumnType(out)
+}
+
+func isTypeSpace(ch byte) bool {
+	return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
+}
+
 // With returns ColumnType(p1, p2, ...) from ColumnType.
 func (c ColumnType) With(params ...string) ColumnType {
 	if len(params) == 0 {

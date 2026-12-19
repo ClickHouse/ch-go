@@ -191,6 +191,7 @@ func (c ColMap[K, V]) Prepare() error {
 
 // Infer ensures Inferable column propagation.
 func (c *ColMap[K, V]) Infer(t ColumnType) error {
+	t = t.trimTrailingCommas()
 	keytype, valtype, hascomma := strings.Cut(string(t.Elem()), ",")
 	if !hascomma || strings.ContainsRune(valtype, ',') {
 		return errors.New("invalid map type")

@@ -34,6 +34,7 @@ func (c ColDateTime) Type() ColumnType {
 }
 
 func (c *ColDateTime) Infer(t ColumnType) error {
+	t = t.trimTrailingCommas()
 	sub := t.Elem()
 	if sub == "" {
 		c.Location = nil
