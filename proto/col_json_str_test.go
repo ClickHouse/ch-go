@@ -148,3 +148,21 @@ func BenchmarkColJSONStr_EncodeColumn(b *testing.B) {
 		data.EncodeColumn(&buf)
 	}
 }
+
+func TestColJSONStr_HelpersCreateJSONTypes(t *testing.T) {
+	// The helpers' doc comments promise Nullable(JSON) and Array(JSON), but
+	// they used to delegate to the inner String column, so reads of
+	// Nullable(JSON) and Array(JSON) columns failed with "unexpected type".
+	var data ColJSONStr
+	if got := data.Nullable().Type().String(); got != "Nullable(JSON)" {
+		t.Errorf("Nullable(): %q != %q", got, "Nullable(JSON)")
+	}
+	if got := data.Array().Type().String(); got != "Array(JSON)" {
+		t.Errorf("Array(): %q != %q", got, "Array(JSON)")
+	}
+	// The server does not accept LowCardinality(JSON); the helper keeps the
+	// String serialization, and the doc comment says so.
+	if got := data.LowCardinality().Type().String(); got != "LowCardinality(String)" {
+		t.Errorf("LowCardinality(): %q != %q", got, "LowCardinality(String)")
+	}
+}
