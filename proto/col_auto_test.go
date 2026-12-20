@@ -67,3 +67,24 @@ func TestColAuto_Infer(t *testing.T) {
 		require.Equal(t, 0, r.Data.Rows())
 	}
 }
+
+func TestColAuto_InferDateTime64Whitespace(t *testing.T) {
+	// The server accepts every whitespace byte inside `DateTime64(...)`,
+	// not only a space, for example in a type name read from a CRLF file.
+	for _, tt := range []struct {
+		in   ColumnType
+		want ColumnType
+	}{
+		{"DateTime64(3,\r'UTC')", "DateTime64(3, 'UTC')"},
+		{"DateTime64(\f3)", "DateTime64(3)"},
+		{"DateTime64(3\v)", "DateTime64(3)"},
+		{"DateTime64(3,\t'UTC')", "DateTime64(3, 'UTC')"},
+		{"DateTime64(\n3,\n'UTC'\n)", "DateTime64(3, 'UTC')"},
+		{"Nullable(DateTime64(3\n))", "Nullable(DateTime64(3))"},
+		{"Array(DateTime64(\t3))", "Array(DateTime64(3))"},
+	} {
+		var c ColAuto
+		require.NoError(t, c.Infer(tt.in), "Infer(%q)", tt.in)
+		require.Equal(t, tt.want, c.Data.Type(), "Infer(%q)", tt.in)
+	}
+}
