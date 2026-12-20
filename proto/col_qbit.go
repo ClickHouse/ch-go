@@ -268,6 +268,11 @@ func (c *ColQBit) Infer(t ColumnType) error {
 		return err
 	}
 
+	if c.rows > 0 && c.elementType == elementType && c.dimension == dimension {
+		// The column already has this layout, so keep the rows appended before Infer.
+		return nil
+	}
+
 	c.elementType = elementType
 	c.dimension = dimension
 	c.bitWidth = bitWidth
