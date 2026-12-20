@@ -62,8 +62,10 @@ func (c *ColDateTime64) Infer(t ColumnType) error {
 		return errors.Errorf("invalid DateTime64: no elements in %q", t)
 	}
 	pStr, locStr, hasloc := strings.Cut(elem, ",")
-	pStr = strings.Trim(pStr, `' `)
-	locStr = strings.Trim(locStr, `' `)
+	// The server reads space, tab, line feed, CR, form feed and vertical
+	// tab as whitespace inside `DateTime64(...)`, so trim all of them.
+	pStr = strings.Trim(pStr, "' \t\n\r\f\v")
+	locStr = strings.Trim(locStr, "' \t\n\r\f\v")
 	n, err := strconv.ParseUint(pStr, 10, 8)
 	if err != nil {
 		return errors.Wrap(err, "parse precision")
