@@ -2,6 +2,7 @@ package proto
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -18,12 +19,14 @@ var (
 // ColDateTime64 implements ColumnOf[time.Time].
 //
 // If Precision is not set, Append and Row() panics.
+// If a timestamp exceeds the tick range, Prepare returns an error until Reset.
 // Use ColDateTime64Raw to work with raw DateTime64 values.
 type ColDateTime64 struct {
 	Data         []DateTime64
 	Location     *time.Location
 	Precision    Precision
 	PrecisionSet bool
+	overflow     bool
 }
 
 func (c *ColDateTime64) WithPrecision(p Precision) *ColDateTime64 {
@@ -43,6 +46,15 @@ func (c ColDateTime64) Rows() int {
 
 func (c *ColDateTime64) Reset() {
 	c.Data = c.Data[:0]
+	c.overflow = false
+}
+
+// Prepare rejects an out-of-range timestamp before the block is encoded.
+func (c ColDateTime64) Prepare() error {
+	if c.overflow {
+		return errors.Errorf("DateTime64(%d) tick overflow", c.Precision)
+	}
+	return nil
 }
 
 func (c ColDateTime64) Type() ColumnType {
@@ -107,7 +119,34 @@ func (c *ColDateTime64) Append(v time.Time) {
 	if !c.PrecisionSet {
 		panic("DateTime64: no precision set")
 	}
+	if !c.fits(v) {
+		// Preserve row counts for arrays and nullable columns until Prepare.
+		c.overflow = true
+		c.AppendRaw(0)
+		return
+	}
 	c.AppendRaw(ToDateTime64(v, c.Precision))
+}
+
+func (c ColDateTime64) fits(v time.Time) bool {
+	// Most timestamps fit even at nanosecond precision.
+	const limit = math.MaxInt64 / int64(time.Second)
+	sec := v.Unix()
+	if (sec > -limit && sec < limit) || v.IsZero() {
+		return true
+	}
+
+	// Reflect negative times around the epoch by mapping tick n to -1-n.
+	// This lets us check both bounds without multiplying seconds by ticks.
+	ns := int64(v.Nanosecond())
+	if sec < 0 {
+		sec = -1 - sec
+		ns = int64(time.Second) - 1 - ns
+	}
+	scale := c.Precision.Scale()
+	ticks := int64(time.Second) / scale
+	last := math.MaxInt64 / ticks
+	return sec < last || (sec == last && ns/scale <= math.MaxInt64%ticks)
 }
 
 func (c *ColDateTime64) AppendArr(v []time.Time) {
@@ -116,7 +155,7 @@ func (c *ColDateTime64) AppendArr(v []time.Time) {
 	}
 
 	for _, item := range v {
-		c.AppendRaw(ToDateTime64(item, c.Precision))
+		c.Append(item)
 	}
 }
 
