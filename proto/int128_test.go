@@ -102,9 +102,9 @@ func TestInt128ConversionBounds(t *testing.T) {
 }
 
 func TestInt128UInt64ConversionBounds(t *testing.T) {
-	const max = uint64(math.MaxUint64)
-	assert.True(t, Int128FromUInt64(max).IsUInt64())
-	assert.True(t, UInt128FromUInt64(max).IsUInt64())
+	const maxUint64 = uint64(math.MaxUint64)
+	assert.True(t, Int128FromUInt64(maxUint64).IsUInt64())
+	assert.True(t, UInt128FromUInt64(maxUint64).IsUInt64())
 	assert.False(t, UInt128{High: 1}.IsUInt64())
 	for _, v := range []Int128{
 		Int128FromInt(-1),
@@ -113,6 +113,6 @@ func TestInt128UInt64ConversionBounds(t *testing.T) {
 		{High: 1, Low: 5},
 	} {
 		assert.False(t, v.IsUInt64())
-		assert.Equal(t, max, v.UInt64())
+		assert.Equal(t, maxUint64, v.UInt64())
 	}
 }
