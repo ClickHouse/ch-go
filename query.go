@@ -696,6 +696,7 @@ func (c *Client) Do(ctx context.Context, q Query) (err error) {
 	done := make(chan struct{})
 	var (
 		gotException atomic.Bool
+		inputStarted bool
 		colInfo      chan proto.ColInfoInput
 	)
 	if q.Result == nil && len(q.Input) > 0 {
@@ -733,10 +734,14 @@ func (c *Client) Do(ctx context.Context, q Query) (err error) {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case v := <-colInfo:
+			case v, ok := <-colInfo:
+				if !ok {
+					return nil
+				}
 				info = v
 			}
 		}
+		inputStarted = len(q.Input) > 0
 		if err := c.sendInput(ctx, info, q); err != nil {
 			return errors.Wrap(err, "send input")
 		}
@@ -795,5 +800,11 @@ func (c *Client) Do(ctx context.Context, q Query) (err error) {
 		}
 		return nil
 	})
-	return g.Wait()
+	err = g.Wait()
+	if inputStarted && gotException.Load() {
+		// The server can reject an input block before it consumes all the
+		// bytes. Do not let a pool reuse a possibly out-of-sync connection.
+		_ = c.Close()
+	}
+	return err
 }
