@@ -13,6 +13,14 @@ type ColJSONStr struct {
 	Str ColStr
 }
 
+// ClickHouse parses even the rows marked NULL. An empty string is not JSON.
+func (*ColJSONStr) nullValue(v string) string {
+	if v == "" {
+		return "{}"
+	}
+	return v
+}
+
 // Append string to column.
 func (c *ColJSONStr) Append(v string) {
 	c.Str.Append(v)
@@ -135,6 +143,13 @@ type ColJSONBytes struct {
 // Row returns row with number i.
 func (c ColJSONBytes) Row(i int) []byte {
 	return c.RowBytes(i)
+}
+
+func (*ColJSONBytes) nullValue(v []byte) []byte {
+	if len(v) == 0 {
+		return []byte("{}")
+	}
+	return v
 }
 
 // Append byte slice to column.

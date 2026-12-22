@@ -110,6 +110,11 @@ func (c *ColNullable[T]) Append(v Nullable[T]) {
 		null = boolFalse
 	}
 	c.Nulls.Append(null)
+	if !v.Set {
+		if col, ok := c.Values.(interface{ nullValue(T) T }); ok {
+			v.Value = col.nullValue(v.Value)
+		}
+	}
 	c.Values.Append(v.Value)
 }
 
