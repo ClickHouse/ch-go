@@ -11,26 +11,32 @@ type Int128 struct {
 	High uint64 // last 64 bits
 }
 
-// Int value of Int128.
-//
-// Returns math.MaxInt if High is set.
-func (i Int128) Int() int {
-	switch i.High {
-	case 0, math.MaxUint64:
-		return int(i.Low)
-	default:
-		return math.MaxInt
-	}
+// IsInt reports whether i fits in an int.
+func (i Int128) IsInt() bool {
+	return Int128FromInt(int(i.Low)) == i
 }
 
-// UInt64 value of Int128.
+// Int returns i as an int, or math.MaxInt if it does not fit.
+// Use IsInt to distinguish overflow from math.MaxInt.
+func (i Int128) Int() int {
+	if !i.IsInt() {
+		return math.MaxInt
+	}
+	return int(i.Low)
+}
+
+// IsUInt64 reports whether i fits in a uint64.
+func (i Int128) IsUInt64() bool {
+	return i.High == 0
+}
+
+// UInt64 returns i as a uint64, or math.MaxUint64 if it does not fit.
+// Use IsUInt64 to distinguish overflow from math.MaxUint64.
 func (i Int128) UInt64() uint64 {
-	switch i.High {
-	case 0, math.MaxUint64:
-		return uint64(int(i.Low))
-	default:
+	if !i.IsUInt64() {
 		return math.MaxUint64
 	}
+	return i.Low
 }
 
 // Int128FromInt creates new Int128 from int.
@@ -56,17 +62,32 @@ type UInt128 struct {
 	High uint64 // last 64 bits
 }
 
-// UInt64 returns UInt64 value of UInt128.
+// IsUInt64 reports whether i fits in a uint64.
+func (i UInt128) IsUInt64() bool {
+	return i.High == 0
+}
+
+// UInt64 returns i as a uint64, or math.MaxUint64 if it does not fit.
+// Use IsUInt64 to distinguish overflow from math.MaxUint64.
 func (i UInt128) UInt64() uint64 {
-	if i.High > 0 {
+	if !i.IsUInt64() {
 		return math.MaxUint64
 	}
 	return i.Low
 }
 
-// Int returns Int value of UInt128.
+// IsInt reports whether i fits in an int.
+func (i UInt128) IsInt() bool {
+	return i.High == 0 && i.Low <= math.MaxInt
+}
+
+// Int returns i as an int, or math.MaxInt if it does not fit.
+// Use IsInt to distinguish overflow from math.MaxInt.
 func (i UInt128) Int() int {
-	return int(i.UInt64())
+	if !i.IsInt() {
+		return math.MaxInt
+	}
+	return int(i.Low)
 }
 
 // UInt128FromInt creates new UInt128 from int.
