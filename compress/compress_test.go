@@ -78,29 +78,73 @@ func TestCompress(t *testing.T) {
 	}
 }
 
-func TestCompressBlockSize(t *testing.T) {
-	data := randData(maxCompressBlockSize*2 + 100)
+// requireBlocks checks the blocks that a Writer with method m wrote to data:
+// the header and the data size of each block, and that the blocks decompress to want and nothing more.
+func requireBlocks(t *testing.T, m Method, data, want []byte) {
+	t.Helper()
 
-	for i := range MethodValues() {
-		m := MethodValues()[i]
+	var sizes []int
+	for b := data; len(b) > 0; {
+		require.GreaterOrEqual(t, len(b), headerSize)
+		require.Equal(t, byte(methodTable[m]), b[hMethod])
+		rawSize := int(binary.LittleEndian.Uint32(b[hRawSize:]))
+		require.GreaterOrEqual(t, rawSize, compressHeaderSize)
+		require.LessOrEqual(t, checksumSize+rawSize, len(b))
+		sizes = append(sizes, int(binary.LittleEndian.Uint32(b[hDataSize:])))
+		b = b[checksumSize+rawSize:]
+	}
+	wantSizes := []int{0}
+	if len(want) > 0 {
+		wantSizes = nil
+		for n := len(want); n > 0; n -= maxCompressBlockSize {
+			wantSizes = append(wantSizes, min(n, maxCompressBlockSize))
+		}
+	}
+	require.Equal(t, wantSizes, sizes)
+
+	br := bytes.NewReader(data)
+	r := NewReader(br)
+	got := make([]byte, maxCompressBlockSize)
+	for rest := want; len(rest) > 0; {
+		n := min(len(rest), len(got))
+		_, err := io.ReadFull(r, got[:n])
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(rest[:n], got[:n]))
+		rest = rest[n:]
+	}
+	for {
+		n, err := r.Read(got)
+		require.Zero(t, n)
+		if err != nil {
+			require.ErrorIs(t, err, io.EOF)
+			break
+		}
+	}
+	require.Zero(t, br.Len())
+}
+
+func TestCompressBlockSize(t *testing.T) {
+	// The server rejects a compressed block of more than 256 MiB of data.
+	const size = 260*1024*1024 + 100
+	inputs := []struct {
+		name string
+		data []byte
+	}{
+		{name: "Random", data: randData(size)},
+		{name: "Compressible", data: bytes.Repeat([]byte("ClickHouse"), size/10)},
+	}
+	// The same Writer compresses all sizes, so a call must not keep data of the call before it.
+	sizes := []int{size, 0, 100, maxCompressBlockSize, 2 * maxCompressBlockSize, 3*maxCompressBlockSize + 1}
+
+	for _, m := range MethodValues() {
 		t.Run(m.String(), func(t *testing.T) {
 			w := NewWriter(LevelZero, m)
-			require.NoError(t, w.Compress(data))
-
-			var sizes []int
-			for b := w.Data; len(b) > 0; {
-				require.GreaterOrEqual(t, len(b), headerSize)
-				rawSize := int(binary.LittleEndian.Uint32(b[hRawSize:]))
-				require.LessOrEqual(t, checksumSize+rawSize, len(b))
-				sizes = append(sizes, int(binary.LittleEndian.Uint32(b[hDataSize:])))
-				b = b[checksumSize+rawSize:]
+			for _, in := range inputs {
+				for _, n := range sizes {
+					require.NoError(t, w.Compress(in.data[:n]), "%s, %d bytes", in.name, n)
+					requireBlocks(t, m, w.Data, in.data[:n])
+				}
 			}
-			require.Equal(t, []int{maxCompressBlockSize, maxCompressBlockSize, 100}, sizes)
-
-			out := make([]byte, len(data))
-			_, err := io.ReadFull(NewReader(bytes.NewReader(w.Data)), out)
-			require.NoError(t, err)
-			require.Equal(t, data, out)
 		})
 	}
 }

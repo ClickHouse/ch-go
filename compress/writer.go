@@ -3,6 +3,7 @@ package compress
 import (
 	"encoding/binary"
 	"math"
+	"slices"
 
 	"github.com/go-faster/city"
 	"github.com/go-faster/errors"
@@ -31,11 +32,17 @@ type Writer struct {
 //
 // Data is a sequence of compressed blocks, each holding at most
 // maxCompressBlockSize bytes of buf, like the blocks of `clickhouse-client`.
+// On error, Data is empty.
 func (w *Writer) Compress(buf []byte) error {
 	w.Data = w.Data[:0]
+	if w.method == None {
+		blocks := max(1, (len(buf)+maxCompressBlockSize-1)/maxCompressBlockSize)
+		w.Data = slices.Grow(w.Data, len(buf)+blocks*headerSize)
+	}
 	for {
 		n := min(len(buf), maxCompressBlockSize)
 		if err := w.compressBlock(buf[:n]); err != nil {
+			w.Data = w.Data[:0]
 			return err
 		}
 		buf = buf[n:]
@@ -48,8 +55,12 @@ func (w *Writer) Compress(buf []byte) error {
 // compressBlock appends buf to Data as one compressed block.
 func (w *Writer) compressBlock(buf []byte) error {
 	start := len(w.Data)
-	maxSize := lz4.CompressBlockBound(len(buf))
-	w.Data = append(w.Data, make([]byte, maxSize+headerSize)...)
+	if w.method == None {
+		w.Data = append(w.Data, make([]byte, headerSize)...)
+	} else {
+		maxSize := lz4.CompressBlockBound(len(buf))
+		w.Data = append(w.Data, make([]byte, maxSize+headerSize)...)
+	}
 	block := w.Data[start:]
 	_ = block[:headerSize]
 	block[hMethod] = byte(methodTable[w.method])
@@ -74,7 +85,8 @@ func (w *Writer) compressBlock(buf []byte) error {
 		block = w.Data[start:]
 		n = len(block) - headerSize
 	case None:
-		n = copy(block[headerSize:], buf)
+		w.Data = append(w.Data, buf...)
+		n = len(buf)
 	}
 
 	// security: https://github.com/ClickHouse/ch-go/pull/1041
