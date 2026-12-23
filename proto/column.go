@@ -168,21 +168,26 @@ func (c ColumnType) simpleAggregateValue() ColumnType {
 	)
 	for i := 0; i < len(elem); i++ {
 		ch := elem[i]
-		switch {
-		case quote != 0:
-			if ch == '\\' {
+		if quote != 0 {
+			switch ch {
+			case '\\':
 				i++
-			} else if ch == quote {
+			case quote:
 				quote = 0
 			}
-		case ch == '\'' || ch == '`' || ch == '"':
+			continue
+		}
+		switch ch {
+		case '\'', '`', '"':
 			quote = ch
-		case ch == '(':
+		case '(':
 			depth++
-		case ch == ')':
+		case ')':
 			depth--
-		case ch == ',' && depth == 0:
-			return ColumnType(strings.TrimSpace(elem[i+1:]))
+		case ',':
+			if depth == 0 {
+				return ColumnType(strings.TrimSpace(elem[i+1:]))
+			}
 		}
 	}
 	return c
@@ -295,7 +300,7 @@ const (
 	ColumnTypeJSON           ColumnType = "JSON"
 
 	ColumnTypeSimpleAggregateFunction ColumnType = "SimpleAggregateFunction"
-	ColumnTypeQBit           ColumnType = "QBit"
+	ColumnTypeQBit                    ColumnType = "QBit"
 )
 
 // colWrap wraps Column with type t.
