@@ -148,3 +148,34 @@ func BenchmarkColJSONStr_EncodeColumn(b *testing.B) {
 		data.EncodeColumn(&buf)
 	}
 }
+
+func TestColNullableJSONNull(t *testing.T) {
+	str := NewColNullable[string](&ColJSONStr{})
+	str.AppendArr([]Nullable[string]{NewNullable(`{"a":1}`), Null[string](), NewNullable("")})
+	raw := (&ColJSONBytes{}).Nullable()
+	raw.Append(NewNullable([]byte(`{"a":1}`)))
+	raw.Append(Null[[]byte]())
+	raw.Append(NewNullable([]byte{}))
+
+	// Null map, then one length-prefixed document per row, including NULL.
+	want := []byte("\x00\x01\x00\x07" + `{"a":1}` + "\x02{}\x00")
+	for _, col := range []ColInput{str, raw} {
+		var buf Buffer
+		col.EncodeColumn(&buf)
+		require.Equal(t, want, buf.Buf)
+	}
+
+	str.Reset()
+	str.Append(Nullable[string]{Value: `{"b":2}`})
+	require.Equal(t, `{"b":2}`, str.Row(0).Value)
+
+	raw.Reset()
+	raw.Array().Append([]Nullable[[]byte]{Null[[]byte](), {Value: []byte(`{"b":2}`)}})
+	require.False(t, raw.Row(0).Set)
+	require.Equal(t, []byte("{}"), raw.Row(0).Value)
+	require.Equal(t, []byte(`{"b":2}`), raw.Row(1).Value)
+
+	plain := (&ColStr{}).Nullable()
+	plain.Append(Null[string]())
+	require.Empty(t, plain.Row(0).Value)
+}
