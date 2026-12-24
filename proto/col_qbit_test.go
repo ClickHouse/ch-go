@@ -545,3 +545,23 @@ func BenchmarkColQBit_EncodeColumn_Float32_1536_1000rows(b *testing.B) {
 		col.EncodeColumn(&buf)
 	}
 }
+
+func TestColQBit_InferKeepsAppendedRows(t *testing.T) {
+	for _, et := range []ColumnType{ColumnTypeBFloat16, ColumnTypeFloat32, ColumnTypeFloat64} {
+		t.Run(string(et), func(t *testing.T) {
+			col, err := NewColQBit(et, 3)
+			require.NoError(t, err)
+			require.NoError(t, col.Append([]float32{0.5, 2, 3}))
+			var before Buffer
+			col.EncodeColumn(&before)
+
+			require.NoError(t, col.Infer(col.Type()))
+
+			assert.Equal(t, 1, col.Rows())
+			assert.Equal(t, []float32{0.5, 2, 3}, col.Row(0))
+			var after Buffer
+			col.EncodeColumn(&after)
+			assert.Equal(t, before.Buf, after.Buf)
+		})
+	}
+}
