@@ -371,6 +371,78 @@ func TestTime64_RoundTrip(t *testing.T) {
 	}
 }
 
+func TestTime32_OutOfRange(t *testing.T) {
+	// Valid ClickHouse Time range is [-999:59:59, 999:59:59] = [-3599999, 3599999] seconds
+	const maxTime32 = 3599999
+	const minTime32 = -3599999
+
+	tests := []struct {
+		name        string
+		input       string
+		expected    Time32
+		expectError bool
+	}{
+		// ParseTime32: values outside valid range should error
+		{"parse above max", "1193047:00:00", Time32(0), true},       // 1193047*3600 = 4294969200 > maxTime32
+		{"parse at int32 max", "596523:14:07", Time32(0), true},     // 2147483647 seconds = int32 max
+		{"parse negative large", "-1193047:00:00", Time32(0), true}, // -4294969200 < minTime32
+		// Values within Int32 but outside ClickHouse Time range should also error
+		{"parse 1000 hours", "1000:00:00", Time32(0), true}, // 3600000 > maxTime32
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ParseTime32(tt.input)
+			if tt.expectError {
+				if err == nil {
+					t.Errorf("ParseTime32(%q) expected error but got none, got %v", tt.input, got)
+				}
+			} else {
+				if err != nil {
+					t.Errorf("ParseTime32(%q) unexpected error: %v", tt.input, err)
+				}
+				if got != tt.expected {
+					t.Errorf("ParseTime32(%q) = %v, want %v", tt.input, got, tt.expected)
+				}
+			}
+		})
+	}
+}
+
+func TestIntoTime32_OutOfRange(t *testing.T) {
+	// Valid ClickHouse Time range is [-999:59:59, 999:59:59] = [-3599999, 3599999] seconds
+	const maxTime32 = 3599999
+	const minTime32 = -3599999
+
+	tests := []struct {
+		name     string
+		input    time.Duration
+		expected Time32 // saturated to valid range
+	}{
+		// Values exceeding int32 range
+		{"above uint32", 4294967301 * time.Second, Time32(maxTime32)},    // wraps to 5, should saturate to max
+		{"at int32 max", 2147483648 * time.Second, Time32(maxTime32)},    // 2^31, should saturate to max
+		{"negative large", -4294967301 * time.Second, Time32(minTime32)}, // should saturate to min
+		// Values within Int32 but outside ClickHouse Time range
+		{"1000 hours", 1000 * time.Hour, Time32(maxTime32)},           // 3600000 > maxTime32
+		{"negative 1000 hours", -1000 * time.Hour, Time32(minTime32)}, // -3600000 < minTime32
+		// Edge cases at boundaries
+		{"at max valid", maxTime32 * time.Second, Time32(maxTime32)},
+		{"at min valid", minTime32 * time.Second, Time32(minTime32)},
+		{"just above max", (maxTime32 + 1) * time.Second, Time32(maxTime32)},
+		{"just below min", (minTime32 - 1) * time.Second, Time32(minTime32)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := IntoTime32(tt.input)
+			if got != tt.expected {
+				t.Errorf("IntoTime32(%v) = %v (int32: %d), want %v (int32: %d)", tt.input, got, int32(got), tt.expected, int32(tt.expected))
+			}
+		})
+	}
+}
+
 func TestTime32_TimeConversion(t *testing.T) {
 	tests := []struct {
 		name string
