@@ -16,6 +16,7 @@ type ColAuto struct {
 
 // Infer and initialize Column from ColumnType.
 func (c *ColAuto) Infer(t ColumnType) error {
+	t = t.trimTrailingCommas()
 	if c.Data != nil && !c.Type().Conflicts(t) {
 		// Already ok.
 		c.DataType = t // update subtype if needed

@@ -96,6 +96,7 @@ func qbitBitWidth(elementType ColumnType) (int, error) {
 
 // ParseQBitType parses a QBit type string like "QBit(Float32, 1024)".
 func ParseQBitType(t ColumnType) (elementType ColumnType, dimension int, err error) {
+	t = t.trimTrailingCommas()
 	base := t.Base()
 	if base != "QBit" {
 		return "", 0, fmt.Errorf("not a QBit type: %s", t)
