@@ -113,6 +113,7 @@ func (c ColumnType) decimalDowncast() ColumnType {
 
 // Conflicts reports whether two types conflict.
 func (c ColumnType) Conflicts(b ColumnType) bool {
+	c, b = c.simpleAggregateValue(), b.simpleAggregateValue()
 	if c == b {
 		return false
 	}
@@ -134,6 +135,9 @@ func (c ColumnType) Conflicts(b ColumnType) bool {
 	switch cBase {
 	case ColumnTypeEnum8, ColumnTypeEnum16:
 		return false
+	case ColumnTypeJSON:
+		// Arguments (limits, SKIP, typed paths) do not change the string serialization.
+		return false
 	}
 
 	if c.normalizeCommas() == b.normalizeCommas() {
@@ -147,6 +151,46 @@ func (c ColumnType) Conflicts(b ColumnType) bool {
 		return false
 	}
 	return true
+}
+
+// simpleAggregateValue returns T for SimpleAggregateFunction(f, T), which has the
+// encoding of T, and c for any other type.
+func (c ColumnType) simpleAggregateValue() ColumnType {
+	if c.Base() != ColumnTypeSimpleAggregateFunction {
+		return c
+	}
+	// The function can have parameters of its own, as in f(1, 'a,b'), so look for
+	// the first comma outside parentheses and quotes.
+	var (
+		elem  = string(c.Elem())
+		depth int
+		quote byte
+	)
+	for i := 0; i < len(elem); i++ {
+		ch := elem[i]
+		if quote != 0 {
+			switch ch {
+			case '\\':
+				i++
+			case quote:
+				quote = 0
+			}
+			continue
+		}
+		switch ch {
+		case '\'', '`', '"':
+			quote = ch
+		case '(':
+			depth++
+		case ')':
+			depth--
+		case ',':
+			if depth == 0 {
+				return ColumnType(strings.TrimSpace(elem[i+1:]))
+			}
+		}
+	}
+	return c
 }
 
 func (c ColumnType) normalizeCommas() ColumnType {
@@ -254,7 +298,9 @@ const (
 	ColumnTypeInterval       ColumnType = "Interval"
 	ColumnTypeNothing        ColumnType = "Nothing"
 	ColumnTypeJSON           ColumnType = "JSON"
-	ColumnTypeQBit           ColumnType = "QBit"
+
+	ColumnTypeSimpleAggregateFunction ColumnType = "SimpleAggregateFunction"
+	ColumnTypeQBit                    ColumnType = "QBit"
 )
 
 // colWrap wraps Column with type t.
