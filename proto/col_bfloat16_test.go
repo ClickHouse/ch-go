@@ -417,6 +417,13 @@ func TestBFloat16_ExhaustiveFloat32ToBFloat16(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping exhaustive Float32 to BFloat16 test in short mode (takes ~60-90s)")
 	}
+	if raceEnabled {
+		// The loop starts no goroutines, so the race detector finds nothing in
+		// it that the run without it does not. It makes the loop about six
+		// times slower (~5 minutes), which is longer than the timeout of the
+		// package in go.test.sh.
+		t.Skip("skipping exhaustive Float32 to BFloat16 test with the race detector (takes ~5 minutes)")
+	}
 
 	// Helper function to compute expected BFloat16 value with round-to-nearest-even
 	expectedBFloat16 := func(f32Bits uint32) uint16 {
