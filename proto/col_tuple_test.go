@@ -179,3 +179,34 @@ func BenchmarkColTuple_EncodeColumn(b *testing.B) {
 		data.EncodeColumn(&buf)
 	}
 }
+
+func TestColTuple_ElementNames(t *testing.T) {
+	for _, tc := range []struct{ name, want string }{
+		{"_a1", "_a1"},
+		{"Nullable", "Nullable"},
+		{"1a", "`1a`"},
+		{" a", "` a`"},
+		{"a ", "`a `"},
+		{"a b", "`a b`"},
+		{"a.b", "`a.b`"},
+		{"a,b", "`a,b`"},
+		{"a$b", "`a$b`"},
+		{"a\"b", "`a\"b`"},
+		{"a`b", "`a\\`b`"},
+		{"a\\b", "`a\\\\b`"},
+		{"東京", "`東京`"},
+		{"a\n\t\r\b\f\x00", "`a\\n\\t\\r\\b\\f\\0`"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			col := Named[int8](new(ColInt8), tc.name)
+			tuple := ColTuple{col, Named[int8](new(ColInt8), "b")}
+			require.Equal(t, tc.name, col.ColumnName())
+
+			var got, want Buffer
+			InputColumn{Name: "t", Data: tuple}.EncodeStart(&got, 0)
+			want.PutString("t")
+			want.PutString("Tuple(" + tc.want + " Int8, b Int8)")
+			require.Equal(t, want.Buf, got.Buf)
+		})
+	}
+}

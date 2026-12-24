@@ -1,6 +1,10 @@
 package proto
 
-import "github.com/go-faster/errors"
+import (
+	"strings"
+
+	"github.com/go-faster/errors"
+)
 
 // ColTuple is Tuple column.
 //
@@ -33,7 +37,7 @@ func (c ColTuple) DecodeState(r *Reader) error {
 // Used in named tuples.
 type ColNamed[T any] struct {
 	ColumnOf[T]
-	Name string
+	Name string // Raw element name, without SQL quoting.
 }
 
 func (c *ColNamed[T]) Infer(t ColumnType) error {
@@ -91,8 +95,24 @@ func (c ColNamed[T]) ColumnName() string {
 	return c.Name
 }
 
+// Match ClickHouse's writeBackQuotedString for tuple element names.
+var tupleNameEscaper = strings.NewReplacer(
+	"\\", "\\\\", "`", "\\`", "\b", "\\b", "\f", "\\f",
+	"\n", "\\n", "\r", "\\r", "\t", "\\t", "\x00", "\\0",
+)
+
+func tupleElementName(name string) string {
+	for i, r := range name {
+		if r == '_' || 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || i > 0 && '0' <= r && r <= '9' {
+			continue
+		}
+		return "`" + tupleNameEscaper.Replace(name) + "`"
+	}
+	return name
+}
+
 func (c ColNamed[T]) Type() ColumnType {
-	return ColumnType(c.Name + " " + c.ColumnOf.Type().String())
+	return ColumnType(tupleElementName(c.Name) + " " + c.ColumnOf.Type().String())
 }
 
 func (c ColTuple) Prepare() error {
