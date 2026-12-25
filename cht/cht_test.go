@@ -110,22 +110,26 @@ func TestCluster(t *testing.T) {
 		}
 	}
 	var (
-		ports = cht.Ports(t, 3*4)
+		// Allocate HTTP with the other ports so a node cannot take a peer's TCP port.
+		ports = cht.Ports(t, 3*5)
 
 		alphaPort            = ports[0]
 		alphaKeeperPort      = ports[1]
 		alphaInternalPort    = ports[2]
 		alphaInterServerPort = ports[3]
+		alphaHTTPPort        = ports[4]
 
-		betaPort            = ports[4]
-		betaKeeperPort      = ports[5]
-		betaInternalPort    = ports[6]
-		betaInterServerPort = ports[7]
+		betaPort            = ports[5]
+		betaKeeperPort      = ports[6]
+		betaInternalPort    = ports[7]
+		betaInterServerPort = ports[8]
+		betaHTTPPort        = ports[9]
 
-		gammaPort            = ports[8]
-		gammaKeeperPort      = ports[9]
-		gammaInternalPort    = ports[10]
-		gammaInterServerPort = ports[11]
+		gammaPort            = ports[10]
+		gammaKeeperPort      = ports[11]
+		gammaInternalPort    = ports[12]
+		gammaInterServerPort = ports[13]
+		gammaHTTPPort        = ports[14]
 	)
 	t.Parallel()
 	const host = "127.0.0.1"
@@ -198,7 +202,7 @@ func TestCluster(t *testing.T) {
 				}),
 				withTableMacros(1, 1),
 				cht.WithInterServerHTTP(alphaInterServerPort),
-				cht.WithTCP(alphaPort), withOptions, cht.WithLog(lg.Named("alpha")),
+				cht.WithTCP(alphaPort), cht.WithHTTP(alphaHTTPPort), withOptions, cht.WithLog(lg.Named("alpha")),
 			),
 			cht.With(
 				cht.WithKeeper(cht.KeeperConfig{
@@ -212,7 +216,7 @@ func TestCluster(t *testing.T) {
 				}),
 				withTableMacros(2, 1),
 				cht.WithInterServerHTTP(betaInterServerPort),
-				cht.WithTCP(betaPort), withOptions, cht.WithLog(lg.Named("beta")),
+				cht.WithTCP(betaPort), cht.WithHTTP(betaHTTPPort), withOptions, cht.WithLog(lg.Named("beta")),
 			),
 			cht.With(
 				cht.WithKeeper(cht.KeeperConfig{
@@ -226,7 +230,7 @@ func TestCluster(t *testing.T) {
 				}),
 				withTableMacros(3, 1),
 				cht.WithInterServerHTTP(gammaInterServerPort),
-				cht.WithTCP(gammaPort), withOptions, cht.WithLog(lg.Named("gamma")),
+				cht.WithTCP(gammaPort), cht.WithHTTP(gammaHTTPPort), withOptions, cht.WithLog(lg.Named("gamma")),
 			),
 		)
 		alpha = servers[0]
