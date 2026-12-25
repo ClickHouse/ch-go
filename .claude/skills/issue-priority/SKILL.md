@@ -161,9 +161,6 @@ Apply them in this order:
    `Urgent`. It is a regression only when the latest release shows the problem
    and the release before it does not. The tags are `vX.Y.Z` (for example
    `v0.76.0`).
-5. **Customer request in Linear.** The issue links (`linear.app`) a Linear
-   issue for a customer request: up one level, but never to `Urgent` (`High`
-   stays `High`).
 
 A defect on the read path (`Query.Result`, `OnResult`, the `Col*` decoders)
 that does not panic gets neither of rules 2 and 3. So at the same reach and
