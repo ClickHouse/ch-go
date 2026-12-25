@@ -54,12 +54,14 @@ type Server struct {
 	Config Config
 }
 
-func writeXML(t testing.TB, name string, v interface{}) {
+func writeXML(name string, v interface{}) error {
 	buf := new(bytes.Buffer)
 	e := xml.NewEncoder(buf)
 	e.Indent("", "  ")
-	require.NoError(t, e.Encode(v))
-	require.NoError(t, os.WriteFile(name, buf.Bytes(), 0o600))
+	if err := e.Encode(v); err != nil {
+		return errors.Wrap(err, "encode")
+	}
+	return os.WriteFile(name, buf.Bytes(), 0o600)
 }
 
 func portOf(t testing.TB, addr string) int {
@@ -104,6 +106,7 @@ type options struct {
 	ddl              *DistributedDDL
 
 	maxServerMemoryUsage int
+	startTimeout         time.Duration
 }
 
 func WithMaxServerMemoryUsage(n int) Option {
@@ -156,6 +159,13 @@ func WithTCP(port int) Option {
 	}
 }
 
+// WithHTTP sets the HTTP port of the server.
+func WithHTTP(port int) Option {
+	return func(o *options) {
+		o.http = port
+	}
+}
+
 func WithMacros(m Map) Option {
 	return func(o *options) {
 		o.macros = m
@@ -179,24 +189,112 @@ func With(opts ...Option) Option {
 	}
 }
 
-// Many concurrent calls to New.
+// Many starts one server for each of opts, concurrently, as New does.
+//
+// Fails the test if a server does not start.
 func Many(t testing.TB, opts ...Option) []Server {
+	t.Helper()
 	if len(opts) == 0 {
 		t.Fatal("Many(t) is invalid")
 	}
-	var wg sync.WaitGroup
-	out := make([]Server, len(opts))
-	for i := range opts {
+	servers, err := many(t, BinOrSkip(t), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return servers
+}
+
+// portAttempts is the maximum number of attempts of ManyWithPorts.
+const portAttempts = 5
+
+// ManyWithPorts allocates n ports with Ports, gets the server options for
+// these ports from opts, and starts the servers as Many does.
+//
+// Ports releases the ports before the servers listen on them, so another
+// listener can take one of them. Then ManyWithPorts stops the servers and
+// starts them again with new ports. It makes at most 5 attempts. A port is
+// lost when a server logs "Address already in use", or when a server timed
+// out to start and another socket listens on one of the ports.
+//
+// Fails the test if the servers do not start.
+func ManyWithPorts(t testing.TB, n int, opts func(ports []int) []Option) []Server {
+	t.Helper()
+	servers, err := manyWithPorts(t, BinOrSkip(t), func() []int { return Ports(t, n) }, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return servers
+}
+
+// manyWithPorts is ManyWithPorts that gets the ports of each attempt from
+// allocate.
+func manyWithPorts(t testing.TB, binaryPath string, allocate func() []int, opts func(ports []int) []Option) ([]Server, error) {
+	for attempt := 1; ; attempt++ {
+		ports := allocate()
+		servers, err := many(t, binaryPath, opts(ports))
+		if err == nil || attempt == portAttempts || !portLost(err, ports) {
+			return servers, err
+		}
+		t.Logf("Attempt %d of %d: %v", attempt, portAttempts, err)
+	}
+}
+
+// many starts one server for each of opts, concurrently.
+//
+// If a server does not start, many stops the other servers and returns the
+// error of the first server that did not start. The error of a server that
+// lost a port comes first, then the error of a server that timed out to
+// start, because the other servers can fail as a result, for example when
+// they need its keeper.
+func many(t testing.TB, binaryPath string, opts []Option) ([]Server, error) {
+	if len(opts) == 0 {
+		return nil, errors.New("no server options")
+	}
+	var (
+		wg      sync.WaitGroup
+		started = make([]*server, len(opts))
+		errs    = make([]error, len(opts))
+	)
+	for i, o := range opts {
 		wg.Add(1)
-		o := opts[i]
-		idx := i
 		go func() {
 			defer wg.Done()
-			out[idx] = New(t, o)
+			// The goroutine stops in start if t.TempDir fails.
+			errs[i] = errors.New("start did not return")
+			started[i], errs[i] = start(t, binaryPath, o)
 		}()
 	}
 	wg.Wait()
-	return out
+
+	first := -1
+	for i, err := range errs {
+		if err != nil && (first < 0 || cause(err) > cause(errs[first])) {
+			first = i
+		}
+	}
+	if first >= 0 {
+		for i, err := range errs {
+			if err != nil && i != first {
+				t.Logf("Server %d: %v", i, err)
+			}
+		}
+		for i, s := range started {
+			if s == nil {
+				continue
+			}
+			if err := s.stop(); err != nil {
+				t.Logf("Server %d: stop: %v", i, err)
+			}
+		}
+		return nil, errors.Wrapf(errs[first], "server %d", first)
+	}
+
+	out := make([]Server, len(started))
+	for i, s := range started {
+		s.stopOnCleanup(t)
+		out[i] = s.Server
+	}
+	return out, nil
 }
 
 // Skip test if e2e is not available.
@@ -240,15 +338,134 @@ type OpenTelemetry struct {
 // Override binary with CH_BIN.
 // Can be clickhouse-server or clickhouse.
 func New(t testing.TB, opts ...Option) Server {
+	t.Helper()
+	s, err := start(t, BinOrSkip(t), opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.stopOnCleanup(t)
+	return s.Server
+}
+
+// server is a started ClickHouse server process.
+type server struct {
+	Server
+
+	cmd    *exec.Cmd
+	cancel context.CancelFunc
+	wait   chan error
+}
+
+// stop kills the server and waits until it exits.
+func (s *server) stop() error {
+	defer s.cancel()
+
+	if err := s.cmd.Process.Signal(syscall.SIGKILL); err != nil {
+		return errors.Wrap(err, "kill")
+	}
+	if err := <-s.wait; err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+			return errors.Wrap(err, "wait")
+		}
+	}
+	return nil
+}
+
+func (s *server) stopOnCleanup(t testing.TB) {
+	t.Cleanup(func() {
+		t.Log("Shutting down")
+		startClose := time.Now()
+		require.NoError(t, s.stop())
+		t.Log("Closed in", time.Since(startClose).Round(time.Millisecond))
+	})
+}
+
+// startError is the error of a server that did not start.
+type startError struct {
+	err      error    // exit status or start timeout
+	messages []string // error messages of the server log
+	timeout  bool     // the server timed out to start
+}
+
+func (e *startError) Error() string {
+	if len(e.messages) == 0 {
+		return e.err.Error()
+	}
+	return e.err.Error() + ": " + strings.Join(e.messages, "; ")
+}
+
+func (e *startError) Unwrap() error {
+	return e.err
+}
+
+// portTaken reports whether err is a startError of a server that lost a port.
+func portTaken(err error) bool {
+	var startErr *startError
+	return errors.As(err, &startErr) && startErr.portTaken()
+}
+
+// cause orders start errors by how likely they are the cause of the other
+// errors of the same start: a lost port, then a start timeout, then the rest.
+func cause(err error) int {
+	var startErr *startError
+	switch {
+	case !errors.As(err, &startErr):
+		return 0
+	case startErr.portTaken():
+		return 2
+	case startErr.timeout:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// portLost reports whether a server lost one of ports. A server that timed
+// out to start was killed before it could log the listen error, so then
+// the ports are checked.
+func portLost(err error, ports []int) bool {
+	var startErr *startError
+	if !errors.As(err, &startErr) {
+		return false
+	}
+	return startErr.portTaken() || (startErr.timeout && portInUse(ports))
+}
+
+// portInUse reports whether another socket listens on one of ports.
+func portInUse(ports []int) bool {
+	for _, port := range ports {
+		ln, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+		if errors.Is(err, syscall.EADDRINUSE) {
+			return true
+		}
+		if err == nil {
+			_ = ln.Close()
+		}
+	}
+	return false
+}
+
+// portTaken reports whether the server did not start because another socket
+// listens on one of its ports.
+func (e *startError) portTaken() bool {
+	for _, m := range e.messages {
+		if strings.Contains(m, "Address already in use") {
+			return true
+		}
+	}
+	return false
+}
+
+// start starts a ClickHouse server and waits until it is ready for
+// connections. It does not stop the test, so it can run in any goroutine.
+func start(t testing.TB, binaryPath string, opts ...Option) (*server, error) {
 	o := options{
 		lg: zap.NewNop(),
 	}
 	for _, opt := range opts {
 		opt(&o)
 	}
-
-	binaryPath := BinOrSkip(t)
-	ctx, cancel := context.WithCancel(context.Background())
 
 	// Setup data directory and config.
 	dir := t.TempDir()
@@ -296,15 +513,21 @@ func New(t testing.TB, opts ...Option) Server {
 		Macros:         o.macros,
 		DistributedDDL: o.ddl,
 	}
-	writeXML(t, cfgPath, cfg)
+	if err := writeXML(cfgPath, cfg); err != nil {
+		return nil, errors.Wrap(err, "write config")
+	}
 	for _, dir := range []string{
 		cfg.Path,
 		cfg.TempPath,
 		cfg.UserFilesPath,
 	} {
-		require.NoError(t, os.MkdirAll(dir, 0o750))
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return nil, errors.Wrap(err, "create directory")
+		}
 	}
-	require.NoError(t, os.WriteFile(userCfgPath, usersCfg, 0o600))
+	if err := os.WriteFile(userCfgPath, usersCfg, 0o600); err != nil {
+		return nil, errors.Wrap(err, "write users config")
+	}
 
 	// Setup command.
 	var args []string
@@ -314,16 +537,48 @@ func New(t testing.TB, opts ...Option) Server {
 		args = append(args, "server")
 	}
 	args = append(args, "--config-file", cfgPath)
+	ctx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(ctx, binaryPath, args...) // #nosec G204
+	// The output can stay open after the server exits, for example in a child
+	// process of the binary.
+	cmd.WaitDelay = time.Second * 5
 
 	var (
 		tcpAddr  string
 		httpAddr string
+
+		errMux sync.Mutex
+		errMsg []string
+		ready  bool
 	)
 	started := make(chan struct{})
-	onAddr := func(info logInfo) {
+	onLog := func(info logInfo) {
+		if info.Error != "" {
+			msg, _, _ := strings.Cut(info.Error, ", Stack trace")
+			errMux.Lock()
+			defer errMux.Unlock()
+			if ready {
+				// Only the errors before the server is ready go into a startError.
+				return
+			}
+			for _, m := range errMsg {
+				if m == msg {
+					return
+				}
+			}
+			errMsg = append(errMsg, msg)
+			return
+		}
 		if info.Ready {
-			close(started)
+			errMux.Lock()
+			defer errMux.Unlock()
+			if !ready {
+				// A later log message can contain the same words.
+				ready = true
+				errMsg = nil
+				close(started)
+			}
+			return
 		}
 		if !strings.Contains(info.Addr, "127.0.0.1") {
 			return
@@ -336,16 +591,33 @@ func New(t testing.TB, opts ...Option) Server {
 			cfg.TCP = portOf(t, tcpAddr)
 		}
 	}
-	cmd.Stdout = logProxy(o.lg, onAddr)
-	cmd.Stderr = logProxy(o.lg, onAddr)
+	stdout, stdoutDone := logProxy(o.lg, onLog)
+	stderr, stderrDone := logProxy(o.lg, onLog)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	startErr := func(err error, timeout bool) error {
+		errMux.Lock()
+		defer errMux.Unlock()
+		return &startError{err: err, messages: errMsg, timeout: timeout}
+	}
 
-	start := time.Now()
-	require.NoError(t, cmd.Start())
+	startTime := time.Now()
+	if err := cmd.Start(); err != nil {
+		cancel()
+		_ = stdout.Close()
+		_ = stderr.Close()
+		return nil, errors.Wrap(err, "start")
+	}
 
-	wait := make(chan error)
+	wait := make(chan error, 1)
 	go func() {
-		defer close(wait)
-		wait <- cmd.Wait()
+		err := cmd.Wait()
+		// All output of the server is in the log proxies now.
+		_ = stdout.Close()
+		_ = stderr.Close()
+		<-stdoutDone
+		<-stderrDone
+		wait <- err
 	}()
 
 	startTimeout := time.Second * 10
@@ -353,38 +625,34 @@ func New(t testing.TB, opts ...Option) Server {
 		// RISC-V devboards are slow.
 		startTimeout = time.Minute
 	}
+	if o.startTimeout > 0 {
+		startTimeout = o.startTimeout
+	}
 
 	select {
 	case <-started:
-		t.Log("Started", time.Since(start).Round(time.Millisecond), tcpAddr, httpAddr)
+		t.Log("Started", time.Since(startTime).Round(time.Millisecond), tcpAddr, httpAddr)
 	case err := <-wait:
-		t.Fatal(err)
-	case <-time.After(startTimeout):
-		t.Fatal("Clickhouse timed out to start")
-	}
-
-	t.Cleanup(func() {
-		defer cancel()
-
-		require.NoError(t, cmd.Process.Signal(syscall.SIGKILL))
-
-		// Done.
-		t.Log("Shutting down")
-		startClose := time.Now()
-
-		if err := <-wait; err != nil {
-			// Check for SIGKILL.
-			var exitErr *exec.ExitError
-			require.ErrorAs(t, err, &exitErr)
-			require.Equal(t, exitErr.Sys().(syscall.WaitStatus).Signal(), syscall.SIGKILL)
+		cancel()
+		if err == nil {
+			err = errors.New("clickhouse exited before it was ready")
 		}
-
-		t.Log("Closed in", time.Since(startClose).Round(time.Millisecond))
-	})
-
-	return Server{
-		TCP:    tcpAddr,
-		HTTP:   httpAddr,
-		Config: cfg,
+		return nil, startErr(err, false)
+	case <-time.After(startTimeout):
+		cancel()
+		// Wait until the killed process exited and its output is processed.
+		waitErr := <-wait
+		return nil, startErr(errors.Errorf("clickhouse timed out to start (%v)", waitErr), true)
 	}
+
+	return &server{
+		Server: Server{
+			TCP:    tcpAddr,
+			HTTP:   httpAddr,
+			Config: cfg,
+		},
+		cmd:    cmd,
+		cancel: cancel,
+		wait:   wait,
+	}, nil
 }
