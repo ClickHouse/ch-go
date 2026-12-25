@@ -112,19 +112,24 @@ func (c *ColJSONStr) DecodeColumn(r *Reader, rows int) error {
 	return c.Str.DecodeColumn(r, rows)
 }
 
-// LowCardinality returns LowCardinality(JSON).
+// LowCardinality returns LowCardinality(String): the server does not accept
+// LowCardinality(JSON), only numbers, strings, Date or DateTime.
 func (c *ColJSONStr) LowCardinality() *ColLowCardinality[string] {
 	return c.Str.LowCardinality()
 }
 
 // Array is helper that creates Array(JSON).
 func (c *ColJSONStr) Array() *ColArr[string] {
-	return c.Str.Array()
+	return &ColArr[string]{
+		Data: c,
+	}
 }
 
 // Nullable is helper that creates Nullable(JSON).
 func (c *ColJSONStr) Nullable() *ColNullable[string] {
-	return c.Str.Nullable()
+	return &ColNullable[string]{
+		Values: c,
+	}
 }
 
 // ColJSONBytes is ColJSONStr wrapper to be ColumnOf for []byte.
