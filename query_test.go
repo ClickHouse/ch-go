@@ -1576,6 +1576,34 @@ func TestClient_OpenTelemetryInstrumentation(t *testing.T) {
 	}), "select")
 }
 
+func TestClientRejectedInput(t *testing.T) {
+	ctx := context.Background()
+	conn := Conn(t)
+	require.NoError(t, conn.Do(ctx, Query{
+		Body: "CREATE TABLE rejected_input (v Int8) ENGINE = MergeTree ORDER BY tuple()",
+	}))
+
+	var values proto.ColStr
+	values.Append("not a number")
+	q := Query{
+		Body:  "INSERT INTO rejected_input VALUES",
+		Input: proto.Input{{Name: "v", Data: &values}},
+	}
+
+	// If the server rejects the query before it requests data, the
+	// connection can still serve the next query.
+	missing := q
+	missing.Body = "INSERT INTO missing_table VALUES"
+	require.True(t, IsException(conn.Do(ctx, missing)))
+	require.False(t, conn.IsClosed())
+	require.NoError(t, conn.Ping(ctx))
+
+	err := conn.Do(ctx, q)
+	require.True(t, IsException(err), "expected server exception, got %v", err)
+	require.True(t, conn.IsClosed(), "client still open after rejected data block")
+	require.ErrorIs(t, conn.Do(ctx, Query{Body: "SELECT 1"}), ErrClosed)
+}
+
 func TestClientInsert(t *testing.T) {
 	var (
 		body      proto.ColStr
