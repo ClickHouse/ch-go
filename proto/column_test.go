@@ -111,3 +111,52 @@ func TestColumnType_Elem(t *testing.T) {
 		})
 	})
 }
+
+func TestColumnType_BaseWhitespace(t *testing.T) {
+	for _, tc := range []struct {
+		t    ColumnType
+		base ColumnType
+		elem ColumnType
+	}{
+		{"Array (Int8)", ColumnTypeArray, "Int8"},
+		{"Nullable\t(Int8)", ColumnTypeNullable, "Int8"},
+		{"Nullable\n(Int8)", ColumnTypeNullable, "Int8"},
+		{"Decimal (9, 2)", ColumnTypeDecimal, "9, 2"},
+		{"Enum8 ('a' = 1)", ColumnTypeEnum8, "'a' = 1"},
+	} {
+		t.Run(tc.t.String(), func(t *testing.T) {
+			require.Equal(t, tc.base, tc.t.Base())
+			require.Equal(t, tc.elem, tc.t.Elem())
+		})
+	}
+}
+
+func TestColumnType_ConflictsWhitespace(t *testing.T) {
+	for _, tc := range []struct{ a, b ColumnType }{
+		{"Array (Int8)", "Array(Int8)"},
+		{"Array(Int8)", "Array (Int8)"},
+		{"Nullable\t(Int8)", "Nullable(Int8)"},
+		{"Array(Nullable (Int8))", "Array(Nullable(Int8))"},
+		{"Decimal (9, 2)", "Decimal(9, 2)"},
+		{"Enum8 ('a' = 1)", "Enum8('a' = 1)"},
+		{"Map (String, String)", "Map(String, String)"},
+		{"Map(String, Array (Int8))", "Map(String, Array(Int8))"},
+		{"Tuple (Int8, String)", "Tuple(Int8, String)"},
+		{"Tuple\t(Int8, String)", "Tuple(Int8,String)"},
+		{"FixedString (16)", "FixedString(16)"},
+		{"QBit (Float32, 8)", "QBit(Float32, 8)"},
+		{"Tuple (`it's a` Int8, `x (y)` String)", "Tuple(`it's a` Int8, `x (y)` String)"},
+		{"Tuple (\"it's a\" Int8, \"x (y)\" String)", "Tuple(\"it's a\" Int8, \"x (y)\" String)"},
+		{"Tuple (`a\\`b (c)` Int8)", "Tuple(`a\\`b (c)` Int8)"},
+		{"Tuple (`a``b (c)` Int8)", "Tuple(`a``b (c)` Int8)"},
+		{"Tuple (`a\"b` Int8, `c (d)` Int8)", "Tuple(`a\"b` Int8, `c (d)` Int8)"},
+	} {
+		require.Falsef(t, tc.a.Conflicts(tc.b), "%q vs %q", tc.a, tc.b)
+	}
+	require.True(t, ColumnType("Array (Int8)").Conflicts("Array(String)"))
+	require.True(t, ColumnType("Map (String, String)").Conflicts("Map(String, Int8)"))
+	require.True(t, ColumnType("FixedString (16)").Conflicts("FixedString(8)"))
+	require.True(t, ColumnType("Tuple(`x (y)` Int8)").Conflicts("Tuple(`x(y)` Int8)"))
+	require.True(t, ColumnType("Tuple(\"x (y)\" Int8)").Conflicts("Tuple(\"x(y)\" Int8)"))
+	require.True(t, ColumnType("Tuple(`it's (a)` Int8)").Conflicts("Tuple(`it's(a)` Int8)"))
+}
