@@ -378,6 +378,9 @@ func (c *Client) sendInput(ctx context.Context, info proto.ColInfoInput, q Query
 			if !ok || inCol.Name != v.Name {
 				continue
 			}
+			if auto, ok := infer.(*proto.ColAuto); ok && auto.Data != nil && auto.Rows() > 0 && auto.Type().Conflicts(v.Type) {
+				continue
+			}
 			if inferenceDebug != nil {
 				inferenceColumns[inCol.Name] = v.Type
 			}
