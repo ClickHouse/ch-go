@@ -1576,6 +1576,57 @@ func TestClient_OpenTelemetryInstrumentation(t *testing.T) {
 	}), "select")
 }
 
+func TestClient_ColAutoInput(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		leadingID bool
+		stream    bool
+	}{
+		{name: "FirstColumn"},
+		{name: "SecondColumn", leadingID: true},
+		{name: "Streaming", stream: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			c := Conn(t)
+			require.NoError(t, c.Do(ctx, Query{Body: "CREATE TABLE samples (id UInt8, v Int64) ENGINE = MergeTree ORDER BY tuple()"}))
+			var a proto.ColAuto
+			require.NoError(t, a.Infer(proto.ColumnTypeInt32))
+			src := a.Data.(*proto.ColInt32)
+			src.AppendArr([]int32{-1, 0, 42})
+			in := proto.Input{{Name: "v", Data: &a}}
+			if tc.leadingID {
+				in = append(proto.Input{{Name: "id", Data: &proto.ColUInt8{1, 2, 3}}}, in...)
+			}
+			q := Query{Body: in.Into("samples"), Input: in}
+			want := []int64{-1, 0, 42}
+			if tc.stream {
+				want = append(want, 99)
+				q.OnInput = func(context.Context) error {
+					in.Reset()
+					src.Append(99)
+					return io.EOF
+				}
+			}
+			require.NoError(t, c.Do(ctx, q))
+			var col proto.ColInt64
+			var got []int64
+			require.NoError(t, c.Do(ctx, Query{
+				Body:   "SELECT v FROM samples ORDER BY v",
+				Result: proto.Results{{Name: "v", Data: &col}},
+				OnResult: func(context.Context, proto.Block) error {
+					got = append(got, col...)
+					return nil
+				},
+			}))
+			require.Equal(t, want, got)
+			require.Same(t, src, a.Data)
+			require.Equal(t, proto.ColumnTypeInt32, a.Type())
+		})
+	}
+}
+
 func TestClientInsert(t *testing.T) {
 	var (
 		body      proto.ColStr
