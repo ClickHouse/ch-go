@@ -545,3 +545,40 @@ func BenchmarkColQBit_EncodeColumn_Float32_1536_1000rows(b *testing.B) {
 		col.EncodeColumn(&buf)
 	}
 }
+
+func TestColQBit_InferPreservesRows(t *testing.T) {
+	for _, element := range []ColumnType{ColumnTypeFloat32, ColumnTypeFloat64, ColumnTypeBFloat16} {
+		t.Run(string(element), func(t *testing.T) {
+			col, err := NewColQBit(element, 3)
+			require.NoError(t, err)
+			first := []float32{0.5, 2, 3}
+			second := []float32{4, 5, 6}
+			require.NoError(t, col.Append(first))
+			require.NoError(t, col.Append(second))
+
+			require.NoError(t, col.Infer(col.Type()))
+			require.Equal(t, 2, col.Rows())
+			require.Equal(t, first, col.Row(0))
+			require.Equal(t, second, col.Row(1))
+		})
+	}
+}
+
+func TestColQBit_InferRejectsIncompatibleTypeWithRows(t *testing.T) {
+	col, err := NewColQBit(ColumnTypeFloat32, 3)
+	require.NoError(t, err)
+	row := []float32{0.5, 2, 3}
+	require.NoError(t, col.Append(row))
+
+	for _, other := range []ColumnType{"QBit(Float32, 9)", "QBit(Float64, 3)"} {
+		require.Error(t, col.Infer(other))
+		require.Equal(t, ColumnType("QBit(Float32, 3)"), col.Type())
+		require.Equal(t, 1, col.Rows())
+		require.Equal(t, row, col.Row(0))
+	}
+
+	col.Reset()
+	require.NoError(t, col.Infer("QBit(Float64, 9)"))
+	require.Equal(t, ColumnType("QBit(Float64, 9)"), col.Type())
+	require.Zero(t, col.Rows())
+}
