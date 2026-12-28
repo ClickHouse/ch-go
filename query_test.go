@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-faster/errors"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1184,6 +1185,29 @@ func TestClientCompression(t *testing.T) {
 					},
 				}
 				require.NoError(t, client.Do(ctx, insertQuery), "insert")
+
+				// The block is above 1MB, so it is sent as more than one compressed block.
+				var (
+					gotData proto.ColStr
+					gotRows int
+				)
+				selectData := Query{
+					Body: "SELECT v FROM test_table_big",
+					Result: proto.Results{
+						{Name: "v", Data: &gotData},
+					},
+					OnResult: func(ctx context.Context, b proto.Block) error {
+						for i := 0; i < gotData.Rows(); i++ {
+							if !bytes.Equal(buf, gotData.RowBytes(i)) {
+								return errors.Errorf("row %d: unexpected value", gotRows+i)
+							}
+						}
+						gotRows += gotData.Rows()
+						return nil
+					},
+				}
+				require.NoError(t, client.Do(ctx, selectData), "select")
+				require.Equal(t, data.Rows(), gotRows)
 			})
 		}
 	}
@@ -1191,6 +1215,57 @@ func TestClientCompression(t *testing.T) {
 	t.Run("LZ4HC", testCompression(CompressionLZ4HC))
 	t.Run("ZSTD", testCompression(CompressionZSTD))
 	t.Run("None", testCompression(CompressionNone))
+}
+
+// The block has more than 256 MiB of data, the limit of the server for one compressed block.
+// The test does not run in parallel, so only one such block is in memory.
+func TestClientCompressionLargeBlock(t *testing.T) {
+	ctx := context.Background()
+	value := strings.Repeat("abcdefgh", 131072) // 1 MiB
+	const rows = 260
+
+	for _, c := range []Compression{CompressionLZ4, CompressionLZ4HC, CompressionZSTD, CompressionNone} {
+		t.Run(c.String(), func(t *testing.T) {
+			client := ConnOpt(t, Options{
+				Compression: c,
+				Settings: []Setting{
+					{
+						Important: true,
+						Key:       "network_compression_method",
+						Value:     c.String(),
+					},
+				},
+			})
+			createTable := Query{
+				Body: "CREATE TABLE test_table_large_block (v String) ENGINE = MergeTree ORDER BY tuple()",
+			}
+			require.NoError(t, client.Do(ctx, createTable), "create table")
+
+			var data proto.ColStr
+			for i := 0; i < rows; i++ {
+				data.Append(value)
+			}
+			insertQuery := Query{
+				Body: "INSERT INTO test_table_large_block VALUES",
+				Input: []proto.InputColumn{
+					{Name: "v", Data: &data},
+				},
+			}
+			require.NoError(t, client.Do(ctx, insertQuery), "insert")
+
+			var count, matching proto.ColUInt64
+			selectQuery := Query{
+				Body: "SELECT count() AS c, countIf(v = repeat('abcdefgh', 131072)) AS m FROM test_table_large_block",
+				Result: proto.Results{
+					{Name: "c", Data: &count},
+					{Name: "m", Data: &matching},
+				},
+			}
+			require.NoError(t, client.Do(ctx, selectQuery), "select")
+			require.Equal(t, proto.ColUInt64{rows}, count)
+			require.Equal(t, proto.ColUInt64{rows}, matching)
+		})
+	}
 }
 
 func TestClient_ServerLog(t *testing.T) {
