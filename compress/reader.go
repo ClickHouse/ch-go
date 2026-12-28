@@ -34,7 +34,13 @@ func (r *Reader) readBlock() error {
 	r.pos = 0
 
 	_ = r.header[headerSize-1]
-	if _, err := io.ReadFull(r.reader, r.header); err != nil {
+	if n, err := io.ReadFull(r.reader, r.header); err != nil {
+		if errors.Is(err, io.EOF) {
+			if n == 0 {
+				return io.EOF
+			}
+			err = io.ErrUnexpectedEOF
+		}
 		return errors.Wrap(err, "header")
 	}
 
@@ -55,6 +61,9 @@ func (r *Reader) readBlock() error {
 	_ = r.raw[:rawSize+headerSize-1]
 
 	if _, err := io.ReadFull(r.reader, r.raw[headerSize:]); err != nil {
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
 		return errors.Wrap(err, "read raw")
 	}
 	hGot := city.U128{
@@ -117,6 +126,10 @@ func (r *Reader) readBlock() error {
 func (r *Reader) Read(p []byte) (n int, err error) {
 	if r.pos >= int64(len(r.data)) {
 		if err := r.readBlock(); err != nil {
+			r.data = r.data[:0]
+			if err == io.EOF {
+				return 0, io.EOF
+			}
 			return 0, errors.Wrap(err, "read next block")
 		}
 	}
