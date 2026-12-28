@@ -1,9 +1,15 @@
 package cht
 
 import (
+	"io"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestLog(t *testing.T) {
@@ -82,4 +88,37 @@ func TestLog(t *testing.T) {
 			assert.Equal(t, tc.Entry, parseLog(tc.Input), "input: %q", tc.Input)
 		}
 	})
+}
+
+func TestLogProxyContinuesAfterLongLines(t *testing.T) {
+	core, entries := observer.New(zap.InfoLevel)
+	events := make(chan logInfo, 3)
+	writer := logProxy(zap.New(core), func(info logInfo) { events <- info }).(io.WriteCloser)
+	t.Cleanup(func() { _ = writer.Close() })
+
+	const prefix = "2026.01.01 00:00:00.000000 [ 1 ] {} <Information> Application: "
+	done := make(chan error, 1)
+	go func() {
+		// A marker in the tail of a discarded line must not be parsed.
+		_, err := io.WriteString(writer, prefix+strings.Repeat("x", 100<<10)+"Ready for connections\n"+
+			prefix+"Listening for TCP: 127.0.0.1:9000\n"+
+			prefix+"Ready for connections")
+		_ = writer.Close()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("log writer stopped draining after the long line")
+	}
+	for _, expected := range []logInfo{{Addr: "127.0.0.1:9000"}, {Ready: true}} {
+		select {
+		case event := <-events:
+			require.Equal(t, expected, event)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("missing callback: %+v", expected)
+		}
+	}
+	require.Equal(t, 2, entries.Len())
 }
