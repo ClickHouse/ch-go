@@ -67,6 +67,8 @@ func (e *ColEnum) parse(t ColumnType) error {
 		if !hascomma {
 			return errors.Errorf("bad enum definition %q", def)
 		}
+		// The server reads "==" as "=", but rejects "===" and "= =".
+		right = strings.TrimPrefix(right, "=")
 		left = strings.TrimSpace(left)   // 'hello'
 		right = strings.TrimSpace(right) // 1
 		idx, err := strconv.Atoi(right)
