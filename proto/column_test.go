@@ -74,6 +74,8 @@ func TestColumnType_Elem(t *testing.T) {
 				{A: ColumnTypeArray.Sub(ColumnTypeInt32), B: ColumnTypeArray.Sub(ColumnTypeInt32)},
 				{A: ColumnTypeDateTime.With("Europe/Moscow"), B: ColumnTypeDateTime.With("UTC")},
 				{A: ColumnTypeDateTime.With("Europe/Moscow"), B: ColumnTypeDateTime},
+				{A: "DateTime(0)", B: ColumnTypeDateTime},
+				{A: "DateTime(3)", B: "DateTime(6, 'UTC')"},
 				{A: "Map(String,String)", B: "Map(String, String)"},
 				{A: "Enum8('increment' = 1, 'gauge' = 2)", B: "Int8"},
 				{A: "Int8", B: "Enum8('increment' = 1, 'gauge' = 2)"},
@@ -97,6 +99,9 @@ func TestColumnType_Elem(t *testing.T) {
 				{A: ColumnTypeInt64}, // blank
 				{A: ColumnTypeInt32, B: ColumnTypeInt64},
 				{A: ColumnTypeDateTime, B: ColumnTypeInt32},
+				{A: "DateTime(3)", B: ColumnTypeDateTime},
+				{A: "DateTime(3, 'UTC')", B: ColumnTypeDateTime.With("UTC")},
+				{A: "Array(DateTime(3))", B: "Array(DateTime)"},
 				{A: ColumnTypeArray.Sub(ColumnTypeInt32), B: ColumnTypeArray.Sub(ColumnTypeInt64)},
 				{A: "Map(String,String)", B: "Map(String,Int32)"},
 				{A: "Enum16('increment' = 1, 'gauge' = 2)", B: "Int8"},
