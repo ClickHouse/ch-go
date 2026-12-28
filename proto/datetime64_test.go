@@ -44,6 +44,30 @@ func TestDateTime64_Time(t *testing.T) {
 			assert.Equal(t, vt2.Unix(), int64(0))
 		})
 	}
+	t.Run("OutsideNanosecondRange", func(t *testing.T) {
+		for _, tt := range []struct {
+			p     Precision
+			ticks DateTime64
+			time  string
+		}{
+			{PrecisionSecond, -62135510400, "0001-01-02T00:00:00Z"},
+			{PrecisionSecond, 10413791999, "2299-12-31T23:59:59Z"},
+			{PrecisionMilli, 253402300799999, "9999-12-31T23:59:59.999Z"},
+			{PrecisionMilli, 9223372800000, "2262-04-12T00:00:00Z"},
+			{PrecisionMilli, 10413791999999, "2299-12-31T23:59:59.999Z"},
+			{PrecisionMilli, -10000000000000, "1653-02-10T06:13:20Z"},
+			{PrecisionMilli, -10000000000001, "1653-02-10T06:13:19.999Z"},
+			{PrecisionMicro, 10413791999999999, "2299-12-31T23:59:59.999999Z"},
+			{8, 1041379199999999999, "2299-12-31T23:59:59.99999999Z"},
+			{8, 9223372036854775807, "4892-10-07T21:52:48.54775807Z"},
+			{PrecisionNano, -1, "1969-12-31T23:59:59.999999999Z"},
+		} {
+			want, err := time.Parse(time.RFC3339Nano, tt.time)
+			assert.NoError(t, err)
+			assert.Equal(t, want, tt.ticks.Time(tt.p).UTC(), "%d at precision %d", tt.ticks, tt.p)
+			assert.Equal(t, tt.ticks, ToDateTime64(want, tt.p), "%s at precision %d", tt.time, tt.p)
+		}
+	})
 	t.Run("Duration", func(t *testing.T) {
 		assert.Equal(t, time.Second, PrecisionSecond.Duration(), "sec")
 		assert.Equal(t, time.Nanosecond, PrecisionNano.Duration(), "ns")
