@@ -81,6 +81,15 @@ func TestColumnType_Elem(t *testing.T) {
 				{A: "Enum8", B: "Enum8('increment' = 1, 'gauge' = 2)"},
 				{A: "Decimal256", B: "Decimal(76, 38)"},
 				{A: "Nullable(Decimal256)", B: "Nullable(Decimal(76, 38))"},
+				// Decimal is Decimal(10, 0), and DecimalN(S) is Decimal(P, S) for the precision range of N.
+				{A: "Decimal", B: "Decimal(10, 0)"},
+				{A: "Nullable(Decimal)", B: "Nullable(Decimal(10, 0))"},
+				{A: "Array(Decimal)", B: "Array(Decimal(10, 0))"},
+				{A: "Decimal", B: "Decimal64"},
+				{A: "Decimal32(2)", B: "Decimal(9, 2)"},
+				{A: "Decimal64(2)", B: "Decimal(18, 2)"},
+				{A: "Decimal128(2)", B: "Decimal(38, 2)"},
+				{A: "Decimal256(2)", B: "Decimal(76, 2)"},
 			} {
 				assert.False(t, tt.A.Conflicts(tt.B),
 					"%s ~ %s", tt.A, tt.B,
@@ -100,6 +109,9 @@ func TestColumnType_Elem(t *testing.T) {
 				{A: ColumnTypeArray.Sub(ColumnTypeInt32), B: ColumnTypeArray.Sub(ColumnTypeInt64)},
 				{A: "Map(String,String)", B: "Map(String,Int32)"},
 				{A: "Enum16('increment' = 1, 'gauge' = 2)", B: "Int8"},
+				{A: "Decimal", B: "Decimal(9, 0)"},
+				{A: "Decimal32(2)", B: "Decimal(18, 2)"},
+				{A: "Decimal64(2)", B: "Decimal32"},
 			} {
 				assert.True(t, tt.A.Conflicts(tt.B),
 					"%s !~ %s", tt.A, tt.B,
