@@ -3,6 +3,7 @@ package proto
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -141,13 +142,24 @@ func (c *ColQBit) Reset() {
 	c.rows = 0
 }
 
-// Row reconstructs a vector from the bit-plane representation.
+// Row returns a vector as float32 values. Use RowFloat64 to preserve all
+// bits of a QBit(Float64, N) vector.
 func (c *ColQBit) Row(i int) []float32 {
+	return qbitRow[float32](c, i, nil)
+}
+
+// RowFloat64 returns row i as float64 values, or nil if i is out of range.
+// It reuses dst's storage if possible. Pass nil for a new slice.
+func (c *ColQBit) RowFloat64(i int, dst []float64) []float64 {
+	return qbitRow(c, i, dst)
+}
+
+func qbitRow[T float32 | float64](c *ColQBit, i int, dst []T) []T {
 	if i < 0 || i >= c.rows {
 		return nil
 	}
 
-	result := make([]float32, c.dimension)
+	result := slices.Grow(dst[:0], c.dimension)[:c.dimension]
 
 	// Reconstruct each element from its bits across all bit planes
 	for elemIdx := range c.dimension {
@@ -168,12 +180,11 @@ func (c *ColQBit) Row(i int) []float32 {
 		// Convert bits to float based on element type
 		switch c.elementType {
 		case ColumnTypeBFloat16:
-			result[elemIdx] = BFloat16ToFloat32(uint16(bits))
+			result[elemIdx] = T(BFloat16ToFloat32(uint16(bits)))
 		case ColumnTypeFloat32:
-			result[elemIdx] = math.Float32frombits(uint32(bits))
+			result[elemIdx] = T(math.Float32frombits(uint32(bits)))
 		case ColumnTypeFloat64:
-			f64 := math.Float64frombits(bits)
-			result[elemIdx] = float32(f64)
+			result[elemIdx] = T(math.Float64frombits(bits))
 		}
 	}
 
@@ -182,37 +193,43 @@ func (c *ColQBit) Row(i int) []float32 {
 
 // Append adds a vector to the QBit column.
 func (c *ColQBit) Append(vector []float32) error {
+	return appendQBit(c, vector)
+}
+
+// AppendFloat64 adds a vector to a QBit(Float64, N) column. It rejects
+// other element types to prevent silent narrowing.
+func (c *ColQBit) AppendFloat64(vector []float64) error {
+	if c.elementType != ColumnTypeFloat64 {
+		return errors.New("AppendFloat64 requires a QBit(Float64, N) column")
+	}
+	return appendQBit(c, vector)
+}
+
+func appendQBit[T float32 | float64](c *ColQBit, vector []T) error {
 	if len(vector) != c.dimension {
 		return fmt.Errorf("vector dimension mismatch: expected %d, got %d", c.dimension, len(vector))
 	}
 
-	// Convert vector elements to bit representation
-	bits := make([]uint64, c.dimension)
+	// Extend all planes first so we can transpose each element directly.
+	for planeIdx := range c.bitPlanes {
+		c.bitPlanes[planeIdx] = append(c.bitPlanes[planeIdx], make([]byte, c.bytesPerRow)...)
+	}
 	for i, v := range vector {
+		var bits uint64
 		switch c.elementType {
 		case ColumnTypeBFloat16:
-			bits[i] = uint64(Float32ToBFloat16(v))
+			bits = uint64(Float32ToBFloat16(float32(v)))
 		case ColumnTypeFloat32:
-			bits[i] = uint64(math.Float32bits(v))
+			bits = uint64(math.Float32bits(float32(v)))
 		case ColumnTypeFloat64:
-			bits[i] = math.Float64bits(float64(v))
+			bits = math.Float64bits(float64(v))
 		}
-	}
-
-	// Transpose bits to bit planes
-	for planeIdx := range c.bitWidth {
-		// Allocate space for this row in the bit plane
-		startLen := len(c.bitPlanes[planeIdx])
-		c.bitPlanes[planeIdx] = append(c.bitPlanes[planeIdx], make([]byte, c.bytesPerRow)...)
-
-		// Extract the planeIdx-th bit from each element (MSB first)
-		bitMask := uint64(1) << uint(c.bitWidth-1-planeIdx)
-		for elemIdx := range c.dimension {
-			if (bits[elemIdx] & bitMask) != 0 {
-				// CH byte-group reversal within plane
-				byteIdx := c.bytesPerRow - 1 - elemIdx/8
-				bitIdx := uint(elemIdx % 8)
-				c.bitPlanes[planeIdx][startLen+byteIdx] |= 1 << bitIdx
+		// CH reverses byte groups within a plane and stores the MSB first.
+		offset := (c.rows+1)*c.bytesPerRow - 1 - i/8
+		mask := byte(1 << (i % 8))
+		for planeIdx := range c.bitWidth {
+			if bits&(uint64(1)<<(c.bitWidth-1-planeIdx)) != 0 {
+				c.bitPlanes[planeIdx][offset] |= mask
 			}
 		}
 	}
