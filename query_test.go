@@ -1830,3 +1830,28 @@ func TestQBitWireParity(t *testing.T) {
 		})
 	}
 }
+
+func TestQBitFloat64WireParity(t *testing.T) {
+	conn := Conn(t)
+	if v := conn.ServerInfo(); v.Major < 26 || (v.Major == 26 && v.Minor < 1) {
+		t.Skipf("QBit unsupported on %d.%d", v.Major, v.Minor)
+	}
+
+	// Compare both directions to the server, independently of a local round trip.
+	values := []float64{0.1, 1e300, 1.0000000001, -1e-100, 2.5, -3.5, 4.5, 5.5, -6.5}
+	server, err := proto.NewColQBit(proto.ColumnTypeFloat64, len(values))
+	require.NoError(t, err)
+	require.NoError(t, conn.Do(t.Context(), Query{
+		Body:   "SELECT CAST([0.1, 1e300, 1.0000000001, -1e-100, 2.5, -3.5, 4.5, 5.5, -6.5] AS QBit(Float64, 9)) AS v",
+		Result: proto.Results{{Name: "v", Data: server}},
+	}))
+	require.Equal(t, values, server.RowFloat64(0, nil))
+
+	local, err := proto.NewColQBit(proto.ColumnTypeFloat64, len(values))
+	require.NoError(t, err)
+	require.NoError(t, local.AppendFloat64(values))
+	var want, got proto.Buffer
+	server.EncodeColumn(&want)
+	local.EncodeColumn(&got)
+	require.Equal(t, want.Buf, got.Buf)
+}

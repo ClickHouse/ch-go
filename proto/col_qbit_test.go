@@ -545,3 +545,45 @@ func BenchmarkColQBit_EncodeColumn_Float32_1536_1000rows(b *testing.B) {
 		col.EncodeColumn(&buf)
 	}
 }
+
+func TestColQBit_Float64RoundTrip(t *testing.T) {
+	// Include a partial byte group, distinct NaN payloads and values
+	// that would round to zero, one or infinity as float32.
+	values := []float64{
+		0.1, 1e300, 1.0000000001, math.SmallestNonzeroFloat64,
+		math.Copysign(0, -1), math.Float64frombits(0x7ff8000000001234),
+		math.Float64frombits(0xfff800000000abcd), math.Inf(-1), -math.MaxFloat64,
+	}
+	col, err := NewColQBit(ColumnTypeFloat64, len(values))
+	require.NoError(t, err)
+	require.Error(t, col.AppendFloat64(values[:1]))
+	require.Zero(t, col.Rows())
+	require.NoError(t, col.Append(make([]float32, len(values))))
+	require.NoError(t, col.AppendFloat64(values))
+
+	var buf Buffer
+	col.EncodeColumn(&buf)
+	col.Reset()
+	require.NoError(t, col.DecodeColumn(NewReader(bytes.NewReader(buf.Buf)), 2))
+	require.Nil(t, col.RowFloat64(-1, nil))
+	require.Nil(t, col.RowFloat64(2, nil))
+	dst := make([]float64, len(values))
+	got := col.RowFloat64(1, dst[:0])
+	require.Len(t, got, len(values))
+	require.Same(t, &dst[0], &got[0])
+	for i, v := range values {
+		assert.Equal(t, math.Float64bits(v), math.Float64bits(got[i]), "element %d", i)
+	}
+	assert.Equal(t, make([]float64, len(values)), col.RowFloat64(0, got))
+}
+
+func TestColQBit_Float64NarrowerColumns(t *testing.T) {
+	for _, typ := range []ColumnType{ColumnTypeFloat32, ColumnTypeBFloat16} {
+		col, err := NewColQBit(typ, 2)
+		require.NoError(t, err)
+		require.NoError(t, col.Append([]float32{1.5, -2.25}))
+		require.Error(t, col.AppendFloat64([]float64{0.1, 1e300}))
+		require.Equal(t, 1, col.Rows())
+		assert.Equal(t, []float64{1.5, -2.25}, col.RowFloat64(0, nil))
+	}
+}
