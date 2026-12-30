@@ -1324,6 +1324,22 @@ func TestClient_ServerLog(t *testing.T) {
 func TestClient_ExternalData(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
+	t.Run("EnumLiteral", func(t *testing.T) {
+		t.Parallel()
+		c := Conn(t)
+		var input proto.ColEnum
+		require.NoError(t, input.Infer("Enum8(x'61' = 0x5, 'b' = 6)"))
+		input.Append("a")
+		var label proto.ColStr
+		require.NoError(t, c.Do(ctx, Query{
+			Body:          "SELECT toString(v) AS label FROM external",
+			ExternalTable: "external",
+			ExternalData:  []proto.InputColumn{{Name: "v", Data: &input}},
+			Result:        proto.Results{{Name: "label", Data: &label}},
+		}))
+		require.Equal(t, 1, label.Rows())
+		require.Equal(t, "a", label.First())
+	})
 	t.Run("Named", func(t *testing.T) {
 		t.Parallel()
 		var data proto.ColInt64
