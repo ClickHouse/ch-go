@@ -51,6 +51,67 @@ func (e *ColEnum) AppendArr(vs []string) {
 	e.Values = append(e.Values, vs...)
 }
 
+func parseEnumLabel(s string) (string, error) {
+	if len(s) < 2 || s[1] != '\'' {
+		return strings.Trim(s, "'"), nil
+	}
+	var base, width int
+	switch s[0] {
+	case 'x', 'X':
+		base, width = 16, 2
+	case 'b', 'B':
+		base, width = 2, 8
+	default:
+		return strings.Trim(s, "'"), nil
+	}
+	if len(s) < 3 || s[len(s)-1] != '\'' {
+		return "", errors.Errorf("bad enum label %q", s)
+	}
+	var label strings.Builder
+	// Group digits from the right. Only the first byte can be partial.
+	digits := s[2 : len(s)-1]
+	label.Grow((len(digits) + width - 1) / width)
+	n := len(digits) % width
+	if n == 0 {
+		n = width
+	}
+	for digits != "" {
+		b, err := strconv.ParseUint(digits[:n], base, 8)
+		if err != nil {
+			return "", errors.Wrap(err, "bad enum label")
+		}
+		// ClickHouse omits a zero partial binary byte before full bytes.
+		if base != 2 || n == width || b != 0 || n == len(digits) {
+			label.WriteByte(byte(b))
+		}
+		digits = digits[n:]
+		n = width
+	}
+	return label.String(), nil
+}
+
+func parseEnumNumber(s string, bits int) (int, error) {
+	digits := s
+	if digits != "" && (digits[0] == '-' || digits[0] == '+') {
+		digits = digits[1:]
+	}
+	// Base zero accepts Go octal literals, but ClickHouse reads 010 as ten.
+	base := 10
+	if len(digits) > 2 && (digits[:2] == "0x" || digits[:2] == "0X" || digits[:2] == "0b") {
+		if digits[2] == '_' {
+			return 0, errors.Errorf("bad enum number %q", s)
+		}
+		base = 0
+	} else if strings.Contains(digits, "_") {
+		if strings.HasPrefix(digits, "_") || strings.HasSuffix(digits, "_") || strings.Contains(digits, "__") {
+			return 0, errors.Errorf("bad enum number %q", s)
+		}
+		s = strings.ReplaceAll(s, "_", "")
+	}
+	v, err := strconv.ParseInt(s, base, bits)
+	return int(v), err
+}
+
 func (e *ColEnum) parse(t ColumnType) error {
 	if e.rawToStr == nil {
 		e.rawToStr = map[int]string{}
@@ -59,6 +120,10 @@ func (e *ColEnum) parse(t ColumnType) error {
 		e.strToRaw = map[string]int{}
 	}
 
+	bits := 16
+	if t.Base() == ColumnTypeEnum8 {
+		bits = 8
+	}
 	elements := t.Elem().String()
 	for _, elem := range strings.Split(elements, ",") {
 		def := strings.TrimSpace(elem)
@@ -69,13 +134,14 @@ func (e *ColEnum) parse(t ColumnType) error {
 		}
 		left = strings.TrimSpace(left)   // 'hello'
 		right = strings.TrimSpace(right) // 1
-		idx, err := strconv.Atoi(right)
+		idx, err := parseEnumNumber(right, bits)
 		if err != nil {
 			return errors.Errorf("bad right side of definition %q", right)
 		}
-		left = strings.TrimFunc(left, func(c rune) bool {
-			return c == '\''
-		})
+		left, err = parseEnumLabel(left)
+		if err != nil {
+			return err
+		}
 		e.strToRaw[left] = idx
 		e.rawToStr[idx] = left
 	}
