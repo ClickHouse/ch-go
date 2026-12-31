@@ -73,6 +73,12 @@ func TestColAuto_InferAliases(t *testing.T) {
 		{"BIGINT", "Int64"},
 		{"BIGINT(20)", "Int64"},
 		{"tinyint(1)", "Int8"},
+		{"INT(11) UNSIGNED", "UInt32"},
+		{"bigint(20) signed", "Int64"},
+		{"tinyint(1)  Unsigned", "UInt8"},
+		{"Nullable(SMALLINT(5) SIGNED)", "Nullable(Int16)"},
+		{"Array(MEDIUMINT(8) UNSIGNED)", "Array(UInt32)"},
+		{"LowCardinality(INT1(3) UNSIGNED)", "LowCardinality(UInt8)"},
 		{"Int32(11)", "Int32"},
 		{"FLOAT(12, 2)", "Float32"},
 		{"double(15)", "Float64"},
@@ -125,6 +131,8 @@ func TestColAuto_NoAlias(t *testing.T) {
 	for _, name := range []ColumnType{
 		"int64", "string", "array(Int8)", "VARCHAR(x)", "VARCHAR(2,3)", "VARCHAR(20) suffix", "OtherType",
 		"INT(3,2)", "FLOAT(5,2,1)", "FLOAT(5,)", "BIGINT(x)", "FLOAT(12,2) suffix",
+		"INT(x) UNSIGNED", "INT(3,2) SIGNED", "INT(11) UNSIGNED extra", "INT(11) suffix",
+		"VARCHAR(20) SIGNED", "FLOAT(12,2) UNSIGNED", "Int32(11) UNSIGNED",
 	} {
 		var c ColAuto
 		require.Error(t, c.Infer(name), name)

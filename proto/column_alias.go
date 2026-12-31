@@ -22,8 +22,13 @@ func canonicalColumnType(t ColumnType) ColumnType {
 	if t == base {
 		return name
 	}
-	if !strings.HasSuffix(t.String(), ")") {
-		return t
+	if end := strings.LastIndexByte(t.String(), ')'); end != len(t)-1 {
+		// ClickHouse parses `INT(11) UNSIGNED` as the alias `INT UNSIGNED`.
+		suffix := strings.TrimSpace(t.String()[end+1:])
+		if !strings.EqualFold(suffix, "SIGNED") && !strings.EqualFold(suffix, "UNSIGNED") {
+			return t
+		}
+		name = canonicalTypeName(base + " " + ColumnType(suffix))
 	}
 	switch name {
 	case ColumnTypeString, ColumnTypeInt8, ColumnTypeInt16, ColumnTypeInt32, ColumnTypeInt64,
