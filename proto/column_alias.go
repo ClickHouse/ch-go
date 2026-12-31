@@ -26,10 +26,17 @@ func canonicalColumnType(t ColumnType) ColumnType {
 		return t
 	}
 	switch name {
-	case ColumnTypeString:
-		// String accepts an optional display width but does not store it.
-		if _, err := strconv.ParseUint(strings.TrimSpace(t.Elem().String()), 10, 64); err == nil {
-			return ColumnTypeString
+	case ColumnTypeString, ColumnTypeInt8, ColumnTypeInt16, ColumnTypeInt32, ColumnTypeInt64,
+		ColumnTypeUInt8, ColumnTypeUInt16, ColumnTypeUInt32, ColumnTypeUInt64:
+		// The display width does not affect the stored type.
+		if isDisplayWidth(t.Elem().String()) {
+			return name
+		}
+	case ColumnTypeFloat32, ColumnTypeFloat64, ColumnTypeBFloat16:
+		// Floating-point types also accept an optional number of decimal places.
+		width, places, hasPlaces := strings.Cut(t.Elem().String(), ",")
+		if isDisplayWidth(width) && (!hasPlaces || isDisplayWidth(places)) {
+			return name
 		}
 	case ColumnTypeFixedString, ColumnTypeDateTime, ColumnTypeDateTime64,
 		ColumnTypeDecimal, ColumnTypeDecimal32, ColumnTypeDecimal64, ColumnTypeDecimal128, ColumnTypeDecimal256:
@@ -38,6 +45,11 @@ func canonicalColumnType(t ColumnType) ColumnType {
 		}
 	}
 	return t
+}
+
+func isDisplayWidth(s string) bool {
+	_, err := strconv.ParseUint(strings.TrimSpace(s), 10, 64)
+	return err == nil
 }
 
 // These names follow system.data_type_families. Native names such as

@@ -71,6 +71,14 @@ func TestColAuto_Infer(t *testing.T) {
 func TestColAuto_InferAliases(t *testing.T) {
 	for _, tc := range []struct{ name, canonical ColumnType }{
 		{"BIGINT", "Int64"},
+		{"BIGINT(20)", "Int64"},
+		{"tinyint(1)", "Int8"},
+		{"Int32(11)", "Int32"},
+		{"FLOAT(12, 2)", "Float32"},
+		{"double(15)", "Float64"},
+		{"Nullable(INT(11))", "Nullable(Int32)"},
+		{"Array(FLOAT(12,2))", "Array(Float32)"},
+		{"LowCardinality(BIGINT(20))", "LowCardinality(Int64)"},
 		{"tinyint unsigned", "UInt8"},
 		{"YEAR", "UInt16"},
 		{"smallint", "Int16"},
@@ -114,7 +122,10 @@ func TestColAuto_InferAliases(t *testing.T) {
 }
 
 func TestColAuto_NoAlias(t *testing.T) {
-	for _, name := range []ColumnType{"int64", "string", "array(Int8)", "VARCHAR(x)", "VARCHAR(2,3)", "VARCHAR(20) suffix", "OtherType"} {
+	for _, name := range []ColumnType{
+		"int64", "string", "array(Int8)", "VARCHAR(x)", "VARCHAR(2,3)", "VARCHAR(20) suffix", "OtherType",
+		"INT(3,2)", "FLOAT(5,2,1)", "FLOAT(5,)", "BIGINT(x)", "FLOAT(12,2) suffix",
+	} {
 		var c ColAuto
 		require.Error(t, c.Infer(name), name)
 	}
