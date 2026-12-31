@@ -67,3 +67,55 @@ func TestColAuto_Infer(t *testing.T) {
 		require.Equal(t, 0, r.Data.Rows())
 	}
 }
+
+func TestColAuto_InferAliases(t *testing.T) {
+	for _, tc := range []struct{ name, canonical ColumnType }{
+		{"BIGINT", "Int64"},
+		{"tinyint unsigned", "UInt8"},
+		{"YEAR", "UInt16"},
+		{"smallint", "Int16"},
+		{"int unsigned", "UInt32"},
+		{"bigint unsigned", "UInt64"},
+		{"iNtEgEr", "Int32"},
+		{"double precision", "Float64"},
+		{"BOOLEAN", "Bool"},
+		{"bool", "Bool"},
+		{"TEXT", "String"},
+		{"VARCHAR(255)", "String"},
+		{"binary(16)", "FixedString(16)"},
+		{"INET4", "IPv4"},
+		{"inet6", "IPv6"},
+		{"DATE32", "Date32"},
+		{"time", "Time32"},
+		{"TIME64", "Time64"},
+		{"date", "Date"},
+		{"DATETIME", "DateTime"},
+		{"DateTime32", "DateTime"},
+		{"timestamp('Europe/Berlin')", "DateTime('Europe/Berlin')"},
+		{"datetime64(3, 'Asia/Tokyo')", "DateTime64(3, 'Asia/Tokyo')"},
+		{"decimal(9, 2)", "Decimal(9, 2)"},
+		{"NUMERIC(20, 4)", "Decimal(20, 4)"},
+		{"decimal64(3)", "Decimal64(3)"},
+		{"Nullable(BIGINT)", "Nullable(Int64)"},
+		{"Array(TEXT)", "Array(String)"},
+		{"LowCardinality(varchar(20))", "LowCardinality(String)"},
+		{"Array(Nullable(BIGINT))", "Array(Nullable(Int64))"},
+	} {
+		t.Run(tc.name.String(), func(t *testing.T) {
+			var got, want ColAuto
+			require.NoError(t, want.Infer(tc.canonical))
+			require.NoError(t, got.Infer(tc.name))
+			require.Equal(t, want, got)
+			data := got.Data
+			require.NoError(t, got.Infer(tc.canonical))
+			require.Same(t, data, got.Data)
+		})
+	}
+}
+
+func TestColAuto_NoAlias(t *testing.T) {
+	for _, name := range []ColumnType{"int64", "string", "array(Int8)", "VARCHAR(x)", "VARCHAR(2,3)", "VARCHAR(20) suffix", "OtherType"} {
+		var c ColAuto
+		require.Error(t, c.Infer(name), name)
+	}
+}

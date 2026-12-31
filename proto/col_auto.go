@@ -14,8 +14,15 @@ type ColAuto struct {
 	DataType ColumnType
 }
 
-// Infer and initialize Column from ColumnType.
+// Infer initializes the column and resolves SQL aliases to their canonical types.
 func (c *ColAuto) Infer(t ColumnType) error {
+	if c.Data != nil && c.Type() == t {
+		return nil
+	}
+	return c.infer(canonicalColumnType(t))
+}
+
+func (c *ColAuto) infer(t ColumnType) error {
 	if c.Data != nil && !c.Type().Conflicts(t) {
 		// Already ok.
 		c.DataType = t // update subtype if needed
@@ -54,7 +61,7 @@ func (c *ColAuto) Infer(t ColumnType) error {
 		switch t.Base() {
 		case ColumnTypeArray:
 			inner := new(ColAuto)
-			if err := inner.Infer(t.Elem()); err != nil {
+			if err := inner.infer(t.Elem()); err != nil {
 				return errors.Wrap(err, "array")
 			}
 			innerValue := reflect.ValueOf(inner.Data)
@@ -68,7 +75,7 @@ func (c *ColAuto) Infer(t ColumnType) error {
 			}
 		case ColumnTypeNullable:
 			inner := new(ColAuto)
-			if err := inner.Infer(t.Elem()); err != nil {
+			if err := inner.infer(t.Elem()); err != nil {
 				return errors.Wrap(err, "nullable")
 			}
 			innerValue := reflect.ValueOf(inner.Data)
@@ -82,7 +89,7 @@ func (c *ColAuto) Infer(t ColumnType) error {
 			}
 		case ColumnTypeLowCardinality:
 			inner := new(ColAuto)
-			if err := inner.Infer(t.Elem()); err != nil {
+			if err := inner.infer(t.Elem()); err != nil {
 				return errors.Wrap(err, "low cardinality")
 			}
 			innerValue := reflect.ValueOf(inner.Data)
