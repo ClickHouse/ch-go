@@ -55,6 +55,7 @@ var (
 
 // NewColQBit creates a new QBit column with the specified element type and dimension.
 func NewColQBit(elementType ColumnType, dimension int) (*ColQBit, error) {
+	elementType = canonicalTypeName(elementType)
 	bitWidth, err := qbitBitWidth(elementType)
 	if err != nil {
 		return nil, err
@@ -110,7 +111,7 @@ func ParseQBitType(t ColumnType) (elementType ColumnType, dimension int, err err
 	elementTypeStr := strings.TrimSpace(parts[0])
 	dimensionStr := strings.TrimSpace(parts[1])
 
-	elementType = ColumnType(elementTypeStr)
+	elementType = canonicalTypeName(ColumnType(elementTypeStr))
 	if elementType != ColumnTypeBFloat16 && elementType != ColumnTypeFloat32 && elementType != ColumnTypeFloat64 {
 		return "", 0, fmt.Errorf("invalid QBit element type: %s", elementType)
 	}

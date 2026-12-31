@@ -545,3 +545,25 @@ func BenchmarkColQBit_EncodeColumn_Float32_1536_1000rows(b *testing.B) {
 		col.EncodeColumn(&buf)
 	}
 }
+
+func TestQBitElementAliases(t *testing.T) {
+	for _, tc := range []struct{ name, canonical ColumnType }{
+		{"FLOAT", ColumnTypeFloat32},
+		{"double", ColumnTypeFloat64},
+		{"DOUBLE PRECISION", ColumnTypeFloat64},
+	} {
+		t.Run(tc.name.String(), func(t *testing.T) {
+			element, dimension, err := ParseQBitType(ColumnTypeQBit.With(tc.name.String(), "2"))
+			require.NoError(t, err)
+			require.Equal(t, tc.canonical, element)
+			require.Equal(t, 2, dimension)
+
+			c, err := NewColQBit(tc.name, dimension)
+			require.NoError(t, err)
+			require.Equal(t, ColumnTypeQBit.With(tc.canonical.String(), "2"), c.Type())
+			row := []float32{1.5, -2}
+			require.NoError(t, c.Append(row))
+			require.Equal(t, row, c.Row(0))
+		})
+	}
+}
